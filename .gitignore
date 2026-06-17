@@ -1,0 +1,28 @@
+# Secrets and local environment
+.env
+*.env
+!.env.example
+
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Runtime data
+kupol-backend/data/
+*.log
+
+# Local/generated analysis artifacts
+graphify-out/
+.codegraph/
+.codex/
+.claude/
+.agents/
+.mcp.json
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+*.swp
+
+# Ad-hoc archives
+*.zip

@@ -1,0 +1,32 @@
+# Sanity — local SearXNG instance for fact-checking.
+# JSON output is ENABLED (backend needs it) and the bot limiter is OFF (so our own
+# programmatic requests are not blocked). This instance is reached only from localhost.
+#
+# IMPORTANT about IP rotation: the OUTGOING block below affects ONLY how SearXNG talks to
+# search engines (Google/Bing/...). It does NOT touch your AI traffic — Claude / ChatGPT /
+# Gemini keep going through your fixed VPN exit, because they never pass through SearXNG.
+# Rotation here is OPTIONAL and commented out by default (keep it simple/safe first).
+
+use_default_settings: true
+
+server:
+  secret_key: "sanity-local-searxng-please-change"
+  limiter: false
+  image_proxy: false
+  bind_address: "0.0.0.0"
+
+search:
+  safe_search: 0
+  formats:
+    - html
+    - json
+
+# --- OPTIONAL: make search engines see rotating IPs instead of your VPN exit ---
+# Uncomment ONE option. This only rotates SearXNG -> search-engine traffic.
+# outgoing:
+#   request_timeout: 8.0
+#   using_tor_proxy: true            # free rotation; needs a Tor service reachable by the container
+#   # proxies:
+#   #   all://:
+#   #     - socks5://user:pass@proxyA:1080
+#   #     - socks5://user:pass@proxyB:1080   # SearXNG rotates across the list
