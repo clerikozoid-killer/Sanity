@@ -56,6 +56,36 @@ function removeCheckCommand(text) {
   return cmd.rest;
 }
 
+function messageText(message) {
+  return String(message?.text || message?.caption || message?.quote?.text || "").trim();
+}
+
+function forwardedLabel(message) {
+  const o = message?.forward_origin;
+  if (!o) return "";
+  if (o.type === "channel") {
+    const chat = o.chat || {};
+    return `Переслано из канала: ${chat.title || chat.username || chat.id || "неизвестно"}`;
+  }
+  if (o.type === "chat") {
+    const chat = o.sender_chat || {};
+    return `Переслано из чата: ${chat.title || chat.username || chat.id || "неизвестно"}`;
+  }
+  if (o.type === "user") {
+    const u = o.sender_user || {};
+    const name = [u.first_name, u.last_name].filter(Boolean).join(" ") || u.username || u.id || "пользователь";
+    return `Переслано от: ${name}`;
+  }
+  if (o.type === "hidden_user") return `Переслано от: ${o.sender_user_name || "скрытый отправитель"}`;
+  return "Пересланное сообщение";
+}
+
+function claimFromMessage(message, cfg) {
+  const text = messageText(message);
+  const label = forwardedLabel(message);
+  return [label, text].filter(Boolean).join("\n\n").slice(0, cfg.maxChars);
+}
+
 function chunkText(text, limit = TG_MESSAGE_LIMIT - 200) {
   const src = String(text || "");
   const chunks = [];
@@ -111,11 +141,12 @@ function helpText() {
   return [
     "Sanity проверяет утверждения через тот же backend, что и расширение.",
     "",
-    "В личном чате просто отправьте текст, ссылку или YouTube URL.",
+    "В личном чате просто отправьте текст, ссылку, YouTube URL или перешлите сообщение.",
     "В группе используйте /check <текст или ссылка>.",
+    "Чтобы проверить конкретное сообщение в группе: ответьте на него командой /check.",
     "",
     "Команды:",
-    "/check <текст> — проверить утверждение",
+    "/check <текст> — проверить информацию",
     "/help — подсказка",
   ].join("\n");
 }
@@ -143,17 +174,29 @@ function allowed(message, cfg) {
   return cfg.publicGroups;
 }
 
-function shouldHandle(message) {
+function shouldHandle(message, cfg) {
   const text = message.text || message.caption || "";
   const cmd = commandOf(text);
   if (cmd && ["start", "help", "check", "sanity"].includes(cmd.name)) return true;
   if (message.chat?.type !== "private") return false;
-  return !!text.trim();
+  if (message.forward_origin && messageText(message)) return true;
+  if (message.forward_origin && cfg.checkForwardsWithoutText) return true;
+  return !!messageText(message);
 }
 
 function payloadFromMessage(message, cfg) {
   const raw = message.text || message.caption || "";
-  const claim = removeCheckCommand(raw).slice(0, cfg.maxChars);
+  const cmd = commandOf(raw);
+  let claim = "";
+  if (cmd && ["check", "sanity"].includes(cmd.name) && cmd.rest) {
+    claim = cmd.rest.slice(0, cfg.maxChars);
+  } else if (cmd && ["check", "sanity"].includes(cmd.name) && message.reply_to_message) {
+    claim = claimFromMessage(message.reply_to_message, cfg);
+  } else if (cmd && ["check", "sanity"].includes(cmd.name) && message.external_reply?.quote?.text) {
+    claim = String(message.external_reply.quote.text).trim().slice(0, cfg.maxChars);
+  } else {
+    claim = removeCheckCommand(claimFromMessage(message, cfg)).slice(0, cfg.maxChars);
+  }
   const url = firstUrl(claim);
   const videoUrl = isYouTube(url) ? url : "";
   return {
@@ -174,6 +217,8 @@ export function telegramConfig() {
     maxChars: intEnv("TELEGRAM_BOT_MAX_CHARS", 4000, 200),
     pollTimeoutSec: intEnv("TELEGRAM_BOT_POLL_TIMEOUT", 25, 1),
     dropWebhook: flagEnv("TELEGRAM_BOT_DROP_WEBHOOK", false),
+    setCommands: flagEnv("TELEGRAM_BOT_SET_COMMANDS", true),
+    checkForwardsWithoutText: flagEnv("TELEGRAM_BOT_CHECK_EMPTY_FORWARDS", false),
   };
 }
 
@@ -223,9 +268,21 @@ export function startTelegramBot({ verify }) {
     }
   }
 
+  async function setupCommands() {
+    if (!cfg.setCommands) return;
+    await api("setMyCommands", {
+      commands: [
+        { command: "check", description: "Проверить информацию" },
+        { command: "help", description: "Как пользоваться ботом" },
+      ],
+    }, 15000).catch((e) => {
+      console.warn(`[telegram] setMyCommands failed: ${e.message}`);
+    });
+  }
+
   async function handleMessage(message) {
     const chatId = message.chat?.id;
-    if (!chatId || !shouldHandle(message)) return;
+    if (!chatId || !shouldHandle(message, cfg)) return;
 
     const text = message.text || message.caption || "";
     const cmd = commandOf(text);
@@ -241,7 +298,7 @@ export function startTelegramBot({ verify }) {
 
     const payload = payloadFromMessage(message, cfg);
     if (!payload.claim && !payload.videoUrl) {
-      await sendMessage(chatId, "Пришлите текст, ссылку или YouTube URL для проверки.", { reply_to_message_id: message.message_id });
+      await sendMessage(chatId, "Пришлите текст, ссылку, YouTube URL, перешлите сообщение или ответьте /check на сообщение в группе.", { reply_to_message_id: message.message_id });
       return;
     }
 
@@ -283,6 +340,7 @@ export function startTelegramBot({ verify }) {
 
   async function loop() {
     console.log("[telegram] bot polling started");
+    await setupCommands();
     if (cfg.dropWebhook) {
       await api("deleteWebhook", { drop_pending_updates: false }, 15000).catch((e) => {
         console.warn(`[telegram] deleteWebhook failed: ${e.message}`);
