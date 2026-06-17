@@ -2,12 +2,17 @@
 // Только проверка через бэкенд. Базы/истории нет.
 
 const SETTINGS_KEY = "kupol_settings";
-const DEFAULTS = { backendUrl: "http://localhost:8787", showTrace: false };
+const DEFAULTS = { backendUrl: "http://localhost:8787", apiToken: "", debugToken: "", showTrace: false };
 
 async function getSettings() {
   const r = await chrome.storage.local.get(SETTINGS_KEY);
   const s = { ...DEFAULTS, ...(r[SETTINGS_KEY] || {}) };
-  return { ...s, backendUrl: (s.backendUrl || DEFAULTS.backendUrl).trim() };
+  return {
+    ...s,
+    backendUrl: (s.backendUrl || DEFAULTS.backendUrl).trim(),
+    apiToken: (s.apiToken || "").trim(),
+    debugToken: (s.debugToken || "").trim(),
+  };
 }
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 8 * 60 * 1000) {
@@ -20,10 +25,22 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 8 * 60 * 1000) {
   }
 }
 
-async function postJson(url, payload) {
+function authHeaders(settings, includeDebug = false) {
+  const headers = {};
+  if (settings.apiToken) headers.Authorization = `Bearer ${settings.apiToken}`;
+  if (includeDebug) headers["X-Sanity-Debug"] = "1";
+  if (includeDebug && settings.debugToken) headers["X-Sanity-Debug-Token"] = settings.debugToken;
+  return headers;
+}
+
+async function postJson(url, payload, settings) {
   const res = await fetchWithTimeout(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "X-Sanity-Request-Id": payload.requestId || "" },
+    headers: {
+      "Content-Type": "application/json",
+      "X-Sanity-Request-Id": payload.requestId || "",
+      ...authHeaders(settings, !!settings.showTrace),
+    },
     body: JSON.stringify(payload),
   });
   let data = null;
@@ -45,7 +62,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       try {
         const s = await getSettings();
         const { status, data } = await postJson(verifyUrl(s),
-          { requestId: msg.requestId || "", url: msg.url, pageType: msg.pageType, claim: msg.claim, videoUrl: msg.videoUrl || "" });
+          { requestId: msg.requestId || "", url: msg.url, pageType: msg.pageType, claim: msg.claim, videoUrl: msg.videoUrl || "" }, s);
         const trace = s.showTrace ? (data?.trace || []) : [];
         if (status === 429) { sendResponse({ ok: false, code: "rate_limit", error: data?.error || "Лимит проверок исчерпан", requestId: data?.requestId, trace, showTrace: s.showTrace }); return; }
         if (status !== 200 || !data || data.error) { sendResponse({ ok: false, error: data?.error || ("HTTP " + status), requestId: data?.requestId, trace, showTrace: s.showTrace }); return; }
@@ -60,7 +77,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       try {
         const s = await getSettings();
         if (!s.showTrace || !s.backendUrl || !msg.requestId) { sendResponse({ ok: false, error: "trace unavailable" }); return; }
-        const res = await fetchWithTimeout(traceUrl(s, msg.requestId), {}, 8000);
+        const res = await fetchWithTimeout(traceUrl(s, msg.requestId), { headers: authHeaders(s, true) }, 8000);
         const data = await res.json().catch(() => null);
         if (!res.ok || !data) { sendResponse({ ok: false, error: data?.error || ("HTTP " + res.status) }); return; }
         sendResponse({ ok: true, trace: data });

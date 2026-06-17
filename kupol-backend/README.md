@@ -39,6 +39,43 @@ Sanity оценивает материал по трём осям:
 Сервер перебирает модели и ключи с автофолбэком. При 429 пробует следующую пару
 `модель x ключ`; наружу отдаёт `rate_limit` только если исчерпаны все варианты.
 
+## Hosted-режим: доступ, лимиты, бюджет
+
+Для удалённых пользователей backend должен быть закрыт токенами. Задайте:
+
+```powershell
+setx SANITY_ACCESS_TOKENS "alice:random-token-1:25:180,bob:random-token-2:10:80"
+setx SANITY_REQUIRE_AUTH "1"
+```
+
+Формат одного токена: `label:token:dailyRequests:dailyBudgetUnits`. Последние два поля
+необязательны; если их нет, используются общие лимиты:
+
+- `SANITY_CLIENT_DAILY_REQUESTS=30`
+- `SANITY_CLIENT_DAILY_UNITS=150`
+- `SANITY_CLIENT_RPM=6`
+- `SANITY_CLIENT_MAX_CONCURRENT=1`
+- `SANITY_GLOBAL_DAILY_REQUESTS=200`
+- `SANITY_DAILY_BUDGET_UNITS=1000`
+- `SANITY_MAX_CONCURRENT=2`
+
+`dailyBudgetUnits` — это не деньги и не кэш результатов, а защитная "бухгалтерия" расхода:
+один входящий запрос списывает `SANITY_REQUEST_UNIT_COST=1`, успешный Gemini Flash-вызов
+списывает `SANITY_UNIT_COST_FLASH=10`, Flash Lite — `SANITY_UNIT_COST_FLASH_LITE=2`.
+Ledger хранится в `kupol-backend/data/usage.json` (игнорируется git) и содержит только
+label/hash клиента, счётчики, model calls и token counts из Gemini, без URL, claim и текста страниц.
+
+Для CORS в публичном режиме укажите точные origin:
+
+```powershell
+setx SANITY_CORS_ORIGINS "chrome-extension://EXTENSION_ID,https://your-site.example"
+```
+
+Технические trace/debug закрыты. Для админского доступа задайте `SANITY_DEBUG_TOKEN` и
+передавайте его в `X-Sanity-Debug-Token`. Endpoint `/usage` и `/debug/*` доступны только с
+debug-доступом. Ответ `/verify` не содержит `trace` по умолчанию; расширение запрашивает trace
+только если включён «Журнал проверки».
+
 Маршрутизация по умолчанию:
 
 - Обычный текст: `GEMINI_MODELS_TEXT_LITE=gemini-2.5-flash-lite,gemini-2.5-flash`.

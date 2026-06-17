@@ -9,6 +9,16 @@
 
 import express from "express";
 import cors from "cors";
+import {
+  accessConfig,
+  canSeeDebug,
+  corsOptions,
+  recordGeminiCall,
+  requireAccess,
+  requireDebugAccess,
+  usageSnapshot,
+  wantsTrace,
+} from "./access-control.js";
 import { rateSources, synthesizeConfidence, applySourceAssessments, mergeSources } from "./sources.js";
 import { attachUserFields } from "./result-signals.js";
 
@@ -63,7 +73,10 @@ const VERDICTS = [
 ];
 
 const app = express();
-app.use(cors());
+if (["1", "true", "yes", "on"].includes(String(process.env.SANITY_TRUST_PROXY || "").toLowerCase())) {
+  app.set("trust proxy", true);
+}
+app.use(cors(corsOptions()));
 app.use(express.json({ limit: "256kb" }));
 
 const TRACE_TTL_MS = 30 * 60 * 1000;
@@ -82,6 +95,9 @@ function cleanTraces() {
 function shortText(s, n = 220) {
   return String(s || "").replace(/\s+/g, " ").trim().slice(0, n);
 }
+function hostLabel(u) {
+  try { return new URL(u).hostname.replace(/^www\./, ""); } catch { return ""; }
+}
 function traceCreate(id, meta = {}) {
   cleanTraces();
   const trace = { id, startedAt: nowIso(), updatedAt: nowIso(), updatedAtMs: Date.now(), status: "running", meta, events: [] };
@@ -97,7 +113,7 @@ function traceLog(ctx, stage, detail = {}) {
   trace.updatedAtMs = Date.now();
   if (trace.events.length > 120) trace.events.shift();
   const suffix = Object.keys(detail).length ? ` ${JSON.stringify(detail)}` : "";
-  console.log(`[trace ${ctx.traceId}] ${stage}${suffix}`);
+  if (accessConfig.traceConsole) console.log(`[trace ${ctx.traceId}] ${stage}${suffix}`);
 }
 function traceDone(ctx, status, detail = {}) {
   if (!ctx?.traceId) return;
@@ -106,17 +122,33 @@ function traceDone(ctx, status, detail = {}) {
   if (trace) trace.status = status === "done" ? "done" : "error";
 }
 
-app.get("/", (_req, res) => {
-  res.json({ ok: true, service: "sanity-backend", models_text_lite: MODELS_TEXT_LITE, models_text_strong: MODELS_TEXT_STRONG, models_video: MODELS_VIDEO, keys: KEYS.length, hasKey: KEYS.length > 0 });
+function tracePayload(req, traceId) {
+  if (!wantsTrace(req) || !canSeeDebug(req)) return {};
+  return { trace: traces.get(traceId)?.events || [] };
+}
+
+app.get("/", (req, res) => {
+  const debug = canSeeDebug(req);
+  res.json({
+    ok: true,
+    service: "sanity-backend",
+    models_text_lite: MODELS_TEXT_LITE,
+    models_text_strong: MODELS_TEXT_STRONG,
+    models_video: MODELS_VIDEO,
+    hasKey: KEYS.length > 0,
+    authRequired: accessConfig.authRequired,
+    publicAccess: accessConfig.publicAccess,
+    ...(debug ? { keys: KEYS.length, usage: usageSnapshot() } : {}),
+  });
 });
 
-app.get("/debug/trace/:id", (req, res) => {
+app.get("/debug/trace/:id", requireDebugAccess, (req, res) => {
   const trace = traces.get(req.params.id);
   if (!trace) return res.status(404).json({ error: "trace_not_found" });
   res.json(trace);
 });
 
-app.get("/debug/traces", (_req, res) => {
+app.get("/debug/traces", requireDebugAccess, (_req, res) => {
   cleanTraces();
   res.json([...traces.values()].map((t) => ({
     id: t.id, status: t.status, startedAt: t.startedAt, updatedAt: t.updatedAt, meta: t.meta,
@@ -124,10 +156,14 @@ app.get("/debug/traces", (_req, res) => {
   })).reverse());
 });
 
-app.get("/logs/:id", (req, res) => {
+app.get("/logs/:id", requireDebugAccess, (req, res) => {
   const trace = traces.get(req.params.id);
   if (!trace) return res.status(404).json({ error: "trace_not_found" });
   res.json(trace);
+});
+
+app.get("/usage", requireDebugAccess, (_req, res) => {
+  res.json(usageSnapshot());
 });
 
 // Общий методологический блок (вставляется во все промпты проверки). Суть:
@@ -434,6 +470,7 @@ async function geminiFetch(body, models, { ctx = null, tries = 3, timeoutMs = 0 
       try {
         traceLog(ctx, "gemini.try_pair", { model, key: `#${k + 1}` });
         const res = await geminiFetchOne(body, model, KEYS[k], { tries, timeoutMs, ctx });
+        recordGeminiCall(ctx?.client, model, res?.usageMetadata);
         return { res, model, keyIndex: k };
       } catch (e) {
         if (e.code === "rate_limit") { traceLog(ctx, "gemini.rate_limit", { model, key: `#${k + 1}` }); console.warn(`[gemini] лимит ${model} (ключ #${k + 1}) — следующий`); lastErr = e; continue; }
@@ -1085,37 +1122,38 @@ async function callGemini(payload, ctx = null) {
 }
 
 // POST /verify — полная проверка. Каждый запрос считается заново (база/кэш не используются).
-app.post("/verify", async (req, res) => {
+app.post("/verify", requireAccess, async (req, res) => {
   const body = req.body || {};
   const traceId = shortText(body.requestId || req.get("X-Sanity-Request-Id") || makeTraceId(), 80);
-  const ctx = { traceId };
+  const ctx = { traceId, client: req.sanityClient };
   traceCreate(traceId, {
-    url: shortText(body.url, 180),
+    client: req.sanityClient?.label || "",
+    host: hostLabel(body.url),
     pageType: body.pageType || "generic",
-    videoUrl: shortText(body.videoUrl, 180),
+    videoHost: hostLabel(body.videoUrl),
   });
   try {
     const { url = "", pageType = "generic", claim = "", videoUrl = "" } = body;
     traceLog(ctx, "request.start", { pageType, claimChars: (claim || "").length, hasVideoUrl: !!videoUrl });
     if (!claim.trim() && !videoUrl.trim()) {
       traceDone(ctx, "error", { code: "empty_claim" });
-      return res.status(400).json({ error: "Пустое утверждение (claim)", requestId: traceId, trace: traces.get(traceId)?.events || [] });
+      return res.status(400).json({ error: "Пустое утверждение (claim)", requestId: traceId, ...tracePayload(req, traceId) });
     }
     if (!KEYS.length) {
       traceDone(ctx, "error", { code: "no_key" });
-      return res.status(500).json({ error: "Ключи Gemini не заданы (GEMINI_API_KEYS)", code: "no_key", requestId: traceId, trace: traces.get(traceId)?.events || [] });
+      return res.status(500).json({ error: "Ключи Gemini не заданы (GEMINI_API_KEYS)", code: "no_key", requestId: traceId, ...tracePayload(req, traceId) });
     }
     const verdict = await callGemini({ url, pageType, claim, videoUrl }, ctx);
     traceDone(ctx, "done", { verdict: verdict.verdict, confidence: verdict.confidence, model: verdict.model || verdict.video_model || null });
-    res.json({ ...verdict, requestId: traceId, trace: traces.get(traceId)?.events || [] });
+    res.json({ ...verdict, requestId: traceId, ...tracePayload(req, traceId) });
   } catch (e) {
     if (e.code === "rate_limit") {
       traceDone(ctx, "error", { code: "rate_limit", error: shortText(e.message) });
-      return res.status(429).json({ error: e.message, code: "rate_limit", requestId: traceId, trace: traces.get(traceId)?.events || [] });
+      return res.status(429).json({ error: e.message, code: "rate_limit", requestId: traceId, ...tracePayload(req, traceId) });
     }
     traceDone(ctx, "error", { error: shortText(e.message || e) });
     console.error("[verify]", e.message);
-    res.status(502).json({ error: String(e.message || e), requestId: traceId, trace: traces.get(traceId)?.events || [] });
+    res.status(502).json({ error: String(e.message || e), requestId: traceId, ...tracePayload(req, traceId) });
   }
 });
 
