@@ -76,6 +76,39 @@ setx SANITY_CORS_ORIGINS "chrome-extension://EXTENSION_ID,https://your-site.exam
 debug-доступом. Ответ `/verify` не содержит `trace` по умолчанию; расширение запрашивает trace
 только если включён «Журнал проверки».
 
+## Telegram-бот
+
+Бот опционален и запускается в том же Node-процессе, что и HTTP backend. По умолчанию выключен:
+
+```powershell
+setx TELEGRAM_BOT_ENABLED "1"
+setx TELEGRAM_BOT_TOKEN "123456:telegram-bot-token"
+```
+
+Режим сейчас — long polling через Telegram Bot API. Это удобно для локального/VPS-запуска, потому
+что не нужен публичный webhook URL. Важно: не запускайте несколько инстансов backend-а с
+`TELEGRAM_BOT_ENABLED=1` одновременно, иначе они будут конкурировать за одни и те же updates.
+Если у бота раньше был webhook, можно один раз включить `TELEGRAM_BOT_DROP_WEBHOOK=1`.
+
+Поведение:
+
+- в личном чате бот принимает любой текст, ссылку или YouTube URL;
+- в группе бот реагирует только на `/check <текст или ссылка>`;
+- группы по умолчанию закрыты, включаются через `TELEGRAM_BOT_PUBLIC_GROUPS=1` или allowlist;
+- allowlist: `TELEGRAM_BOT_ALLOWED_CHATS=123456789,-1001234567890,@username`;
+- каждый Telegram chat/user идёт в usage ledger как отдельный клиент `tg-...`;
+- ledger не хранит Telegram-сообщения, URL или claim, только счётчики и расход units.
+
+Отдельные лимиты Telegram-канала:
+
+- `TELEGRAM_BOT_DAILY_REQUESTS=10`
+- `TELEGRAM_BOT_DAILY_UNITS=120`
+- `TELEGRAM_BOT_RPM=3`
+- `TELEGRAM_BOT_MAX_CHARS=4000`
+
+Глобальные `SANITY_GLOBAL_DAILY_REQUESTS`, `SANITY_DAILY_BUDGET_UNITS` и `SANITY_MAX_CONCURRENT`
+продолжают действовать поверх Telegram-лимитов.
+
 Маршрутизация по умолчанию:
 
 - Обычный текст: `GEMINI_MODELS_TEXT_LITE=gemini-2.5-flash-lite,gemini-2.5-flash`.

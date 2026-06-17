@@ -6,7 +6,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "check": "node --check server.js && node --check sources.js && node --check result-signals.js && node --check access-control.js",
+    "check": "node --check server.js && node --check sources.js && node --check result-signals.js && node --check access-control.js && node --check telegram-bot.js",
     "test": "node sources.test.mjs"
   },
   "engines": {

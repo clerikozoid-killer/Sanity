@@ -21,6 +21,7 @@ import {
 } from "./access-control.js";
 import { rateSources, synthesizeConfidence, applySourceAssessments, mergeSources } from "./sources.js";
 import { attachUserFields } from "./result-signals.js";
+import { startTelegramBot, telegramConfig } from "./telegram-bot.js";
 
 const PORT = process.env.PORT || 8787;
 // Пул ключей: GEMINI_API_KEYS="key1,key2,..." (можно и одиночный GEMINI_API_KEY).
@@ -129,6 +130,7 @@ function tracePayload(req, traceId) {
 
 app.get("/", (req, res) => {
   const debug = canSeeDebug(req);
+  const tg = telegramConfig();
   res.json({
     ok: true,
     service: "sanity-backend",
@@ -138,6 +140,7 @@ app.get("/", (req, res) => {
     hasKey: KEYS.length > 0,
     authRequired: accessConfig.authRequired,
     publicAccess: accessConfig.publicAccess,
+    telegram: { enabled: tg.enabled, configured: !!tg.token, mode: tg.enabled ? "polling" : "off" },
     ...(debug ? { keys: KEYS.length, usage: usageSnapshot() } : {}),
   });
 });
@@ -1121,6 +1124,32 @@ async function callGemini(payload, ctx = null) {
   return verifyClaim({ claim: payload.claim, pageType: payload.pageType, url: payload.url, ctx });
 }
 
+async function verifyTelegramPayload({ payload, client, traceMeta = {} }) {
+  const traceId = `tg-${makeTraceId()}`;
+  const ctx = { traceId, client };
+  traceCreate(traceId, traceMeta);
+  try {
+    const { url = "", pageType = "generic", claim = "", videoUrl = "" } = payload || {};
+    traceLog(ctx, "telegram.request.start", { pageType, claimChars: (claim || "").length, hasVideoUrl: !!videoUrl });
+    if (!claim.trim() && !videoUrl.trim()) {
+      const err = new Error("Пустое утверждение");
+      err.code = "empty_claim";
+      throw err;
+    }
+    if (!KEYS.length) {
+      const err = new Error("Ключи Gemini не заданы (GEMINI_API_KEYS)");
+      err.code = "no_key";
+      throw err;
+    }
+    const verdict = await callGemini({ url, pageType, claim, videoUrl }, ctx);
+    traceDone(ctx, "done", { verdict: verdict.verdict, confidence: verdict.confidence, model: verdict.model || verdict.video_model || null });
+    return { verdict, traceId };
+  } catch (e) {
+    traceDone(ctx, "error", { code: e.code || "error", error: shortText(e.message || e) });
+    throw e;
+  }
+}
+
 // POST /verify — полная проверка. Каждый запрос считается заново (база/кэш не используются).
 app.post("/verify", requireAccess, async (req, res) => {
   const body = req.body || {};
@@ -1161,4 +1190,5 @@ app.listen(PORT, () => {
   console.log(`Sanity-бэкенд слушает http://localhost:${PORT}`);
   console.log(`Проверка: ${MODELS_TEXT_STRONG.join(" → ")} | Видео-просмотр: ${MODELS_VIDEO.join(" → ")} | Ключей: ${KEYS.length}`);
   console.log(`Веб-поиск (SearXNG): ${SEARXNG_URLS.join(", ")} | + Википедия (ru,en) | Базы нет (каждый запрос — свежий анализ)`);
+  startTelegramBot({ verify: verifyTelegramPayload });
 });

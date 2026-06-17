@@ -182,13 +182,10 @@ function clientRecord(client) {
 function publicClient(req) {
   const salt = env.SANITY_USAGE_SALT || "sanity-local";
   const ipHash = sha(`${salt}:${req.ip || req.socket?.remoteAddress || "unknown"}`, 12);
-  return {
+  return makeUsageClient({
     id: `anon:${ipHash}`,
     label: `anon-${ipHash}`,
-    dailyRequests: accessConfig.clientDailyRequests,
-    dailyUnits: accessConfig.clientDailyUnits,
-    perMinute: accessConfig.clientPerMinute,
-  };
+  });
 }
 
 function fail(status, code, error) {
@@ -234,16 +231,25 @@ function canStart(client) {
   return { ok: true, rec };
 }
 
-export function requireAccess(req, res, next) {
-  const auth = authenticateRequest(req);
-  if (!auth.ok) return res.status(auth.status).json({ error: auth.error, code: auth.code });
+export function makeUsageClient({ id, label, dailyRequests, dailyUnits, perMinute }) {
+  const safeId = String(id || "").trim();
+  if (!safeId) throw new Error("usage client id is required");
+  return {
+    id: safeId,
+    label: String(label || safeId).trim(),
+    dailyRequests: Number.isFinite(Number(dailyRequests)) ? Number(dailyRequests) : accessConfig.clientDailyRequests,
+    dailyUnits: Number.isFinite(Number(dailyUnits)) ? Number(dailyUnits) : accessConfig.clientDailyUnits,
+    perMinute: Number.isFinite(Number(perMinute)) ? Number(perMinute) : accessConfig.clientPerMinute,
+  };
+}
 
-  const start = canStart(auth.client);
+export function beginUsage(client) {
+  const start = canStart(client);
   if (!start.ok) {
     usage.global.denied += 1;
-    if (auth.client) clientRecord(auth.client).denied += 1;
+    if (client) clientRecord(client).denied += 1;
     saveUsage();
-    return res.status(start.status).json({ error: start.error, code: start.code });
+    return start;
   }
 
   const rec = start.rec;
@@ -253,15 +259,35 @@ export function requireAccess(req, res, next) {
   rec.units += accessConfig.requestUnitCost;
   rec.minuteRequests += 1;
   globalInFlight += 1;
-  clientInFlight.set(auth.client.id, (clientInFlight.get(auth.client.id) || 0) + 1);
+  clientInFlight.set(client.id, (clientInFlight.get(client.id) || 0) + 1);
   saveUsage();
+
+  return {
+    ok: true,
+    client,
+    dailyRemaining: Math.max(0, client.dailyRequests - rec.requests),
+    budgetRemaining: Math.max(0, client.dailyUnits - rec.units),
+    finish(statusCode = 200) {
+      finishRequest(client, statusCode);
+    },
+  };
+}
+
+export function requireAccess(req, res, next) {
+  const auth = authenticateRequest(req);
+  if (!auth.ok) return res.status(auth.status).json({ error: auth.error, code: auth.code });
+
+  const usageStart = beginUsage(auth.client);
+  if (!usageStart.ok) {
+    return res.status(usageStart.status).json({ error: usageStart.error, code: usageStart.code });
+  }
 
   req.sanityClient = auth.client;
   req.sanityUsageStarted = true;
   res.set("X-Sanity-Client", auth.client.label);
-  res.set("X-Sanity-Daily-Remaining", String(Math.max(0, auth.client.dailyRequests - rec.requests)));
-  res.set("X-Sanity-Budget-Remaining", String(Math.max(0, auth.client.dailyUnits - rec.units)));
-  res.on("finish", () => finishRequest(auth.client, res.statusCode));
+  res.set("X-Sanity-Daily-Remaining", String(usageStart.dailyRemaining));
+  res.set("X-Sanity-Budget-Remaining", String(usageStart.budgetRemaining));
+  res.on("finish", () => usageStart.finish(res.statusCode));
   next();
 }
 
