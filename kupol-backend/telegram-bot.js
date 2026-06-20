@@ -101,40 +101,98 @@ function chunkText(text, limit = TG_MESSAGE_LIMIT - 200) {
   return chunks;
 }
 
+// Escape text for Telegram parse_mode=HTML (only &, <, > are special).
+function esc(s) {
+  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function verdictEmoji(verdict, score10) {
+  const v = String(verdict || "").toLowerCase();
+  if (v.includes("манипул")) return "🎭";
+  if (v.includes("опроверг") || v.includes("ложь") || v.includes("фейк") || v.includes("скам")) return "❌";
+  if (v.includes("спорно") || v.includes("неоднознач")) return "⚖️";
+  if (v.includes("правда") || v.includes("подтвержд")) return "✅";
+  if (score10 >= 7) return "✅";
+  if (score10 <= 3) return "❌";
+  return "🔎";
+}
+
+function scoreDot(score10) {
+  if (score10 >= 7) return "🟢";
+  if (score10 >= 4) return "🟡";
+  return "🔴";
+}
+
 function formatResult(d) {
   const score10 = d.score10 ?? Math.max(0, Math.min(10, Math.round((Number(d.confidence) || 0) / 10)));
-  const lines = [
-    `${d.verdict || "результат"} · ${score10}/10`,
-    "",
-  ];
-  if (d.claim) lines.push(`Что проверялось: ${short(d.claim, 500)}`, "");
-  if (d.summary) lines.push(`Кратко: ${short(d.summary, 700)}`, "");
-  if (d.reason) lines.push(`Почему: ${short(d.reason, 900)}`, "");
-  if (d.what_would_change) lines.push(`Что изменило бы вывод: ${short(d.what_would_change, 500)}`, "");
+  const lines = [];
+
+  const verdict = String(d.verdict || "результат").replace(/_/g, " ");
+  lines.push(`${verdictEmoji(d.verdict, score10)} <b>${esc(verdict)}</b> · ${scoreDot(score10)} <b>${score10}/10</b>`, "");
+
+  if (d.claim) lines.push(`🎯 <b>Что проверялось</b>`, esc(short(d.claim, 500)), "");
+  if (d.summary) lines.push(`📝 <b>Кратко</b>`, esc(short(d.summary, 700)), "");
+  if (d.reason) lines.push(`💡 <b>Почему</b>`, esc(short(d.reason, 900)), "");
+
+  // Manipulation / presentation section.
+  const m = d.manipulation || {};
+  const techniques = Array.isArray(m.techniques) ? m.techniques.slice(0, 6) : [];
+  const slant = String(m.slant || "").trim();
+  const hasSlant = slant && !/нейтрал/i.test(slant);
+  if (m.detected || techniques.length || m.note || hasSlant) {
+    lines.push(`🎭 <b>Манипуляции и подача</b>`);
+    if (m.note) lines.push(esc(short(m.note, 500)));
+    if (techniques.length) lines.push(`Приёмы: ${techniques.map((t) => esc(short(t, 120))).join(", ")}`);
+    if (hasSlant) lines.push(`Продвигает: ${esc(short(slant, 200))}`);
+    lines.push("");
+  } else {
+    lines.push(`🎭 <b>Манипуляции и подача</b>`, "Явных приёмов манипуляции не обнаружено.", "");
+  }
 
   const signals = d.user_signals || {};
   const red = Array.isArray(signals.red) ? signals.red.slice(0, 3) : [];
   const yellow = Array.isArray(signals.yellow) ? signals.yellow.slice(0, 3) : [];
   const green = Array.isArray(signals.green) ? signals.green.slice(0, 3) : [];
   if (red.length || yellow.length || green.length) {
-    lines.push("Сигналы:");
-    for (const x of red) lines.push(`- Риск: ${short(x, 180)}`);
-    for (const x of yellow) lines.push(`- Осторожно: ${short(x, 180)}`);
-    for (const x of green) lines.push(`- Плюс: ${short(x, 180)}`);
+    lines.push(`🚩 <b>Сигналы</b>`);
+    for (const x of red) lines.push(`🔴 ${esc(short(x, 180))}`);
+    for (const x of yellow) lines.push(`🟡 ${esc(short(x, 180))}`);
+    for (const x of green) lines.push(`🟢 ${esc(short(x, 180))}`);
     lines.push("");
   }
 
+  if (d.what_would_change) lines.push(`🔄 <b>Что изменило бы вывод</b>`, esc(short(d.what_would_change, 500)), "");
+
   const sources = Array.isArray(d.sources) ? d.sources.slice(0, 5) : [];
   if (sources.length) {
-    lines.push("Источники:");
-    for (const s of sources) {
-      const title = short(s.title || s.domain || s.url, 120);
-      const stance = s.stance_label || s.stance || "";
-      lines.push(`- ${title}${stance ? ` (${stance})` : ""}`);
-      if (s.url) lines.push(`  ${s.url}`);
-    }
+    lines.push(`📚 <b>Источники</b>`);
+    sources.forEach((s, i) => {
+      const title = esc(short(s.title || s.domain || s.url, 120));
+      const stance = String(s.stance_label || s.stance || "").trim();
+      const tail = stance ? ` — <i>${esc(stance)}</i>` : "";
+      const link = s.url ? `<a href="${esc(s.url)}">${title}</a>` : title;
+      lines.push(`${i + 1}. ${link}${tail}`);
+    });
   }
   return lines.join("\n").trim();
+}
+
+// Map an internal pipeline stage name to a short, human-readable phase shown
+// in the live Telegram status message. Empty string -> keep the current phase.
+function progressPhase(stage) {
+  const s = String(stage || "");
+  if (s.startsWith("transcript.fetch") || s.startsWith("transcript.no") || s === "transcript.done" || s.startsWith("video.transcript_pipeline.start")) return "получаю транскрипт видео…";
+  if (s.startsWith("video.duration")) return "открываю видео…";
+  if (s.startsWith("video.extract")) return "извлекаю утверждения из видео…";
+  if (s.startsWith("chunk.extract") || s.startsWith("video.transcript_pipeline.extracted")) return "разбираю содержание…";
+  if (s.startsWith("transcript.frame") || s.startsWith("transcript.summarize")) return "определяю тему и тезис…";
+  if (s.startsWith("presentation") || s.startsWith("visual")) return "анализирую подачу и сигналы…";
+  if (s.startsWith("deep.scout") || s.startsWith("web.search") || s.startsWith("wiki")) return "ищу источники в интернете…";
+  if (s.startsWith("read.")) return "читаю найденные источники…";
+  if (s.startsWith("verify.strong")) return "проверяю факты по источникам…";
+  if (s.startsWith("chunk.verify")) return "сверяю утверждения с источниками…";
+  if (s.startsWith("gemini.")) return "обращаюсь к модели…";
+  return "";
 }
 
 function helpText() {
@@ -310,13 +368,51 @@ export function startTelegramBot({ verify }) {
     }
 
     await api("sendChatAction", { chat_id: chatId, action: "typing" }, 8000).catch(() => {});
-    await sendMessage(chatId, "Принял. Проверяю, это может занять минуту.", { reply_to_message_id: message.message_id });
+
+    // Live status message: created once, then edited as the pipeline reports
+    // stages, with an elapsed-seconds counter so the user can see it is not stuck.
+    const startedAt = Date.now();
+    let phaseLine = "в процессе анализа…";
+    let statusMsgId = null;
+    let lastText = "";
+    try {
+      const sent = await api("sendMessage", {
+        chat_id: chatId,
+        text: "🔍 Sanity в процессе анализа…",
+        disable_web_page_preview: true,
+        reply_to_message_id: message.message_id,
+      }, 15000);
+      statusMsgId = sent?.message_id || null;
+    } catch { /* status message is best-effort */ }
+
+    const tick = async () => {
+      // Re-arm the "typing…" indicator (Telegram clears it after ~5s) ...
+      await api("sendChatAction", { chat_id: chatId, action: "typing" }, 8000).catch(() => {});
+      if (!statusMsgId) return;
+      // ... and refresh the status message (changing seconds proves liveness).
+      const elapsed = Math.round((Date.now() - startedAt) / 1000);
+      const text = `🔍 Sanity: ${phaseLine}\n\n⏳ ${elapsed} c`;
+      if (text === lastText) return;
+      lastText = text;
+      await api("editMessageText", {
+        chat_id: chatId,
+        message_id: statusMsgId,
+        text,
+        disable_web_page_preview: true,
+      }, 10000).catch(() => {});
+    };
+    const timer = setInterval(() => { tick().catch(() => {}); }, 4000);
+    const onStage = (stage) => {
+      const phase = progressPhase(stage);
+      if (phase) phaseLine = phase;
+    };
 
     let statusCode = 200;
     try {
       const result = await verify({
         payload,
         client,
+        onStage,
         traceMeta: {
           channel: "telegram",
           client: client.label,
@@ -325,11 +421,16 @@ export function startTelegramBot({ verify }) {
           hasVideoUrl: !!payload.videoUrl,
         },
       });
-      await sendMessage(chatId, formatResult(result.verdict));
+      clearInterval(timer);
+      if (statusMsgId) await api("deleteMessage", { chat_id: chatId, message_id: statusMsgId }, 8000).catch(() => {});
+      await sendMessage(chatId, formatResult(result.verdict), { parse_mode: "HTML" });
     } catch (e) {
+      clearInterval(timer);
+      if (statusMsgId) await api("deleteMessage", { chat_id: chatId, message_id: statusMsgId }, 8000).catch(() => {});
       statusCode = e.code === "rate_limit" ? 429 : 502;
       await sendMessage(chatId, `Не смог проверить: ${short(e.message || e, 800)}`);
     } finally {
+      clearInterval(timer);
       usage.finish(statusCode);
     }
   }

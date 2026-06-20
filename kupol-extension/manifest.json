@@ -28,5 +28,11 @@
       "js": ["content.js"],
       "run_at": "document_idle"
     }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["icons/compass-dial.png"],
+      "matches": ["<all_urls>"]
+    }
   ]
 }

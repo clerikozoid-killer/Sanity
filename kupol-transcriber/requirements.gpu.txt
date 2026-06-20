@@ -1,0 +1,6 @@
+# GPU-сборка: свежий faster-whisper тянет свежий CTranslate2 (шире поддержка новых архитектур GPU).
+# Библиотеки CUDA/cuDNN берутся из базового образа nvidia/cuda, отдельно их ставить не нужно.
+flask==3.0.3
+faster-whisper>=1.1.0
+yt-dlp>=2024.8.6
+requests>=2.31.0

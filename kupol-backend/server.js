@@ -7,6 +7,11 @@
 // Базы/кэша НЕТ намеренно: каждый запрос — свежий анализ (нет хранилища, которое можно
 // взломать или отравить; нет устаревших вердиктов). Ключ: env GEMINI_API_KEYS.
 
+// Load .env first, before any module reads process.env at import time
+// (access-control.js / telegram-bot.js read env on load). Values already set in
+// the real environment (e.g. GEMINI keys from the .bat) keep precedence — dotenv
+// does not override them.
+import "dotenv/config";
 import express from "express";
 import cors from "cors";
 import {
@@ -22,6 +27,8 @@ import {
 import { rateSources, synthesizeConfidence, applySourceAssessments, mergeSources } from "./sources.js";
 import { attachUserFields } from "./result-signals.js";
 import { startTelegramBot, telegramConfig } from "./telegram-bot.js";
+import { transcribeYouTube, transcriberEnabled } from "./transcriber.js";
+import { chunkTranscript, rankAndDedupClaims, buildChunkExtractPrompt, buildVisualSignalsPrompt } from "./chunking.js";
 
 const PORT = process.env.PORT || 8787;
 // Пул ключей: GEMINI_API_KEYS="key1,key2,..." (можно и одиночный GEMINI_API_KEY).
@@ -44,6 +51,31 @@ const MODELS_TEXT_STRONG = parseList(process.env.GEMINI_MODELS_TEXT || process.e
 const MODELS_VIDEO = parseList(process.env.GEMINI_MODELS_VIDEO ||
   "gemini-2.5-flash,gemini-2.5-flash-lite");
 const geminiUrl = (model) => `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+
+// --- ЧАНКОВЫЙ РАЗБОР ВИДЕО (транскрипт → чанки → извлечение по кускам → чанк-проверка → слияние) ---
+// Включается, когда удалось получить транскрипт (Whisper-сайдкар KUPOL_TRANSCRIBER_URL или субтитры).
+// Бьёт по двум прежним «горлышкам»: сжатию длинного ролика в ~10 утверждений и потолку claim_checks.
+const _bool = (v, def) => {
+  const x = String(v ?? "").toLowerCase().trim();
+  if (["1", "true", "yes", "on"].includes(x)) return true;
+  if (["0", "false", "no", "off"].includes(x)) return false;
+  return def;
+};
+const _num = (v, def, lo, hi) => {
+  const n = parseInt(v, 10);
+  return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : def;
+};
+// Опциональный Gemini-видеопроход ТОЛЬКО ради визуальных сигналов подачи (цвет, мемы, склейки,
+// экранный текст) — их аудио-транскрипт не видит. По умолчанию ВЫКЛ (бережём дефицитную flash-видео квоту).
+const VISUAL_SIGNALS = _bool(process.env.KUPOL_VISUAL_SIGNALS, false);
+// Проверять утверждения чанками (с последующим слиянием) или одним проходом. По умолчанию — чанками.
+const CHUNK_VERIFY = _bool(process.env.KUPOL_CHUNK_VERIFY, true);
+const MAX_VERIFY_CHUNKS = _num(process.env.KUPOL_MAX_VERIFY_CHUNKS, 4, 1, 12); // потолок STRONG-проверок на ролик
+const VERIFY_CONCURRENCY = _num(process.env.KUPOL_VERIFY_CONCURRENCY, 4, 1, 8); // сколько проверок гнать параллельно
+const CHUNK_CLAIMS = _num(process.env.KUPOL_CHUNK_CLAIMS, 5, 2, 8);            // утверждений в одной проверке
+const MAX_CHUNKS = _num(process.env.KUPOL_MAX_CHUNKS, 12, 2, 24);             // потолок чанков извлечения
+const CHUNK_CHARS = _num(process.env.KUPOL_CHUNK_CHARS, 1500, 600, 4000);     // целевой размер чанка
+const EXTRACT_CONCURRENCY = _num(process.env.KUPOL_EXTRACT_CONCURRENCY, 4, 1, 8); // параллельность извлечения
 
 // SearXNG — слой ОТКРЫТОГО веб-поиска (метапоисковик, JSON). ОТКЛЮЧЁН ПО УМОЛЧАНИЮ (пустой список):
 // перебор инстансов = исходящие запросы к поисковикам, что через VPN может ломать соединения и
@@ -115,6 +147,11 @@ function traceLog(ctx, stage, detail = {}) {
   if (trace.events.length > 120) trace.events.shift();
   const suffix = Object.keys(detail).length ? ` ${JSON.stringify(detail)}` : "";
   if (accessConfig.traceConsole) console.log(`[trace ${ctx.traceId}] ${stage}${suffix}`);
+  // Generic progress hook: lets callers (e.g. the Telegram bot) surface live
+  // progress without coupling them to the trace store.
+  if (typeof ctx.onStage === "function") {
+    try { ctx.onStage(stage, detail, event.ms); } catch { /* progress is best-effort */ }
+  }
 }
 function traceDone(ctx, status, detail = {}) {
   if (!ctx?.traceId) return;
@@ -141,6 +178,13 @@ app.get("/", (req, res) => {
     authRequired: accessConfig.authRequired,
     publicAccess: accessConfig.publicAccess,
     telegram: { enabled: tg.enabled, configured: !!tg.token, mode: tg.enabled ? "polling" : "off" },
+    video: {
+      transcriber: transcriberEnabled() ? "on" : "off",
+      chunk_verify: CHUNK_VERIFY,
+      visual_signals: VISUAL_SIGNALS,
+      max_verify_chunks: MAX_VERIFY_CHUNKS,
+      chunk_claims: CHUNK_CLAIMS,
+    },
     ...(debug ? { keys: KEYS.length, usage: usageSnapshot() } : {}),
   });
 });
@@ -228,9 +272,12 @@ function buildPrompt({ claim, pageType, url, viaVideo, extraContext = "" }) {
    добросовестный оппонент/критик; какой важный контекст, факт или сторону материал НЕ показывает;
    какие вопросы стоит задать к нему. Это НЕ обязательно «противоположный политический лагерь» —
    подойдёт ЛЮБОЙ иной угол зрения (другая дисциплина, упущенный нюанс, альтернативная причина).
-   НО для проверяемо-истинного, бесспорного факта (вода кипит при 100 °C, Москва — столица РФ) НЕ
-   выдумывай ложных «контраргументов» ради баланса — ложная симметрия сама по себе манипуляция;
-   тогда оставь alternative_view пустым.
+   ВАЖНО про бесспорные/проверяемо-истинные факты (вода кипит при 100 °C, Москва — столица РФ):
+   alternative_view заполняй ТОЛЬКО реальным фактическим уточнением или контекстом, углубляющим
+   понимание (напр. «верно при нормальном давлении; на высоте или в скороварке порог иной»), и при
+   этом ЯВНО подтверди сам факт. НЕ выдумывай ложных «контраргументов» и НЕ сей необоснованное
+   сомнение ради баланса — ложная симметрия сама по себе манипуляция. Нет честного уточнения —
+   оставь alternative_view пустым.
 
 Не клейми сайт целиком — оценивай конкретный материал.
 
@@ -266,7 +313,15 @@ ${(claim || "").slice(0, 4000)}
 - РАЗДЕЛЯЙ «заявление прозвучало / событие было» (проверяемо) и «спорная ИНТЕРПРЕТАЦИЯ/оценка истинна». «Политик X сказал Y» можно подтвердить (он сказал), но истинность спорного Y — отдельно; не выдавай факт высказывания за доказательство его содержания.
 - ВЕС ДОКАЗАТЕЛЬСТВ по типу: независимое первичное / форензика / спутник / расследование межд. организаций (ООН, HRW, Amnesty) > официальный документ > медиа-пересказ > UGC/соцсети. МНОГО перепечаток одного нарратива одной стороны ≠ много независимых подтверждений. Помечай context (ru/ua/international) и evidenceType ЧЕСТНО — на этом строится анти-перекос.
 
-Верни ТОЛЬКО валидный JSON (без markdown, без пояснений вокруг). Будь ЛАКОНИЧЕН: claim_checks — максимум 6 самых важных утверждений, consensus.positions — максимум 4, alternative_view.points и .questions — максимум по 3; reason/summary/expected_evidence короткими фразами, чтобы ответ поместился целиком. Схема:
+Верни ТОЛЬКО валидный JSON (без markdown, без пояснений вокруг). КРАТКОСТЬ КРИТИЧНА — пользователь читает это в маленькой панели; длинная «простыня» неудобна, а слишком длинный ответ ОБРЫВАЕТСЯ на полуслове. Жёсткие правила:
+- Каждое текстовое поле — ЗАКОНЧЕННАЯ мысль в 1, максимум 2 коротких предложения. НИКОГДА не обрывай фразу на середине: лучше сказать меньше, но целиком.
+- summary ≤ 180 символов; reason ≤ 180; expected_evidence ≤ 140; what_would_change ≤ 140.
+- claim_checks — максимум 5 самых важных утверждений; внутри evidence и conflict — короткой фразой ≤ 100 символов.
+- consensus.positions — максимум 3; consensus.conclusion ≤ 160.
+- alternative_view: summary ≤ 160; points и questions — максимум по 2, каждый пункт ≤ 100 символов и законченным предложением.
+- user_signals: в каждой группе (green/yellow/red) максимум по 2 пункта, каждый ≤ 80 символов.
+- manipulation.techniques — максимум 10 приёмов, каждый КОРОТКОЕ НАЗВАНИЕ (1–5 слов, напр. «эмоц. давление», «подмена понятий»), БЕЗ объяснений; пояснение целиком — только в manipulation.note ≤ 120. plausibility.note ≤ 120.
+Схема:
 {
   "verdict": "${VERDICTS.join("|")}",
   "confidence": <целое 0..100 — итоговая уверенность по ФАКТУ>,
@@ -298,7 +353,7 @@ function buildVideoExtractPrompt() {
 
 2) СИГНАЛЫ ПОДАЧИ (signals): НАБЛЮДАЕМЫЕ приёмы подачи и невербалики — тон и темп речи, нагнетание срочности/страха, эмоциональное давление, монтажные приёмы (резкие склейки, тревожная музыка, кадры не по теме), мимика/жесты ТОЛЬКО если явно видны. Это НЕЙТРАЛЬНЫЕ наблюдения, НЕ «детектор лжи» и НЕ диагноз — не делай выводов о честности или личности человека.
 
-ВАЖНО про формат: claims и signals — это массивы КОРОТКИХ ПЛОСКИХ СТРОК (одно утверждение = одна строка). НЕ добавляй таймкоды, НЕ оборачивай в объекты {start,end,...}, НЕ вкладывай массивы. Максимум 10 claims. Будь лаконичен, чтобы ответ поместился целиком.
+ВАЖНО про формат: claims и signals — это массивы КОРОТКИХ ПЛОСКИХ СТРОК (одно утверждение = одна строка). НЕ добавляй таймкоды, НЕ оборачивай в объекты {start,end,...}, НЕ вкладывай массивы. Максимум 10 claims; максимум 6 signals, каждый — короткой законченной фразой ≤ 80 символов (не обрывай). Будь лаконичен, чтобы ответ поместился целиком.
 
 Верни ТОЛЬКО валидный JSON:
 {
@@ -407,6 +462,10 @@ function extractGroundingSources(candidate) {
 
 // ошибка лимита Gemini → структурированный код для расширения
 class RateLimitError extends Error { constructor(m) { super(m); this.code = "rate_limit"; } }
+// Клиент отключился (перезагрузка/редирект/закрытая вкладка) → отменяем весь пайплайн.
+// Несём через ctx.signal; throwIfCanceled рвёт работу ДО следующего дорогого шага/вызова Gemini.
+class CanceledError extends Error { constructor(m = "Проверка отменена: клиент отключился") { super(m); this.code = "canceled"; } }
+function throwIfCanceled(ctx) { if (ctx?.signal?.aborted) throw new CanceledError(); }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -414,13 +473,18 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // На 429 кидает RateLimitError — сигнал верхнему уровню взять следующий ключ/модель.
 async function geminiFetchOne(body, model, key, { tries = 3, timeoutMs = 0, ctx = null } = {}) {
   let lastErr;
+  const extSignal = ctx?.signal || null;
   for (let i = 0; i < tries; i++) {
+    throwIfCanceled(ctx); // клиент уже отключился — не начинаем новую попытку
     let res;
     // Свой AbortController с таймаутом: undici по умолчанию рубит запрос на 300с
     // («fetch failed») и НЕ даёт это контролировать — для видео это бьёт по длинным роликам.
     // Сами ставим осмысленный потолок и чистим таймер ДО чтения тела (иначе abort оборвёт body).
-    const ctrl = timeoutMs ? new AbortController() : null;
-    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    // Тот же контроллер слушает ctx.signal: отмена клиента мгновенно рвёт текущий запрос к Gemini.
+    const ctrl = (timeoutMs || extSignal) ? new AbortController() : null;
+    const timer = (ctrl && timeoutMs) ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    const onExtAbort = () => ctrl && ctrl.abort();
+    if (extSignal && ctrl) extSignal.addEventListener("abort", onExtAbort, { once: true });
     try {
       traceLog(ctx, "gemini.fetch.start", { model, try: i + 1, timeoutMs: timeoutMs || undefined });
       // ПРЯМОЙ запрос к ИИ (без прокси): Node fetch не применяет HTTP(S)_PROXY — Gemini всегда
@@ -431,13 +495,16 @@ async function geminiFetchOne(body, model, key, { tries = 3, timeoutMs = 0, ctx 
         body: JSON.stringify(body),
         signal: ctrl ? ctrl.signal : undefined,
       });
-    } catch (e) { // сетевой сбой или наш таймаут (abort)
+    } catch (e) { // сетевой сбой, наш таймаут или отмена клиента (всё приходит как AbortError)
       const aborted = e?.name === "AbortError";
+      // Отмена клиента: НЕ ретраим и НЕ фолбэчим на другие ключи/модели — выходим сразу.
+      if (aborted && extSignal?.aborted) { traceLog(ctx, "gemini.fetch.canceled", { model, try: i + 1 }); throw new CanceledError(); }
       traceLog(ctx, aborted ? "gemini.fetch.timeout" : "gemini.fetch.network_error", { model, try: i + 1, timeoutMs: timeoutMs || undefined, error: shortText(e.message) });
       lastErr = aborted ? new Error(`Gemini не ответил за ${Math.round(timeoutMs / 1000)}с (${model})`) : e;
       await sleep(500 * (i + 1)); continue;
     } finally {
       if (timer) clearTimeout(timer);
+      if (extSignal && ctrl) extSignal.removeEventListener("abort", onExtAbort);
     }
     if (res.status === 429) throw new RateLimitError(`Лимит ${model}`);
     if (res.status === 503 || res.status === 500) { // перегрузка модели — временно
@@ -464,6 +531,7 @@ let keyCursor = 0;
 // Автофолбэк: для каждой модели из цепочки перебираем ВСЕ ключи (со сдвигом ротации).
 // rate_limit наружу — только если ВСЕ комбинации модель×ключ упёрлись в лимит.
 async function geminiFetch(body, models, { ctx = null, tries = 3, timeoutMs = 0 } = {}) {
+  throwIfCanceled(ctx);
   const n = KEYS.length || 1;
   const start = keyCursor++ % n; // сдвиг старта для балансировки
   let allRateLimited = true, lastErr;
@@ -476,6 +544,7 @@ async function geminiFetch(body, models, { ctx = null, tries = 3, timeoutMs = 0 
         recordGeminiCall(ctx?.client, model, res?.usageMetadata);
         return { res, model, keyIndex: k };
       } catch (e) {
+        if (e.code === "canceled") throw e; // отмена клиента — наружу немедленно
         if (e.code === "rate_limit") { traceLog(ctx, "gemini.rate_limit", { model, key: `#${k + 1}` }); console.warn(`[gemini] лимит ${model} (ключ #${k + 1}) — следующий`); lastErr = e; continue; }
         allRateLimited = false; lastErr = e; // другая ошибка — пробуем дальше
         traceLog(ctx, "gemini.pair_error", { model, key: `#${k + 1}`, error: shortText(e.message) });
@@ -506,7 +575,7 @@ const decodeEntities = (s) => String(s)
 // Бесплатно, без сторонних библиотек, "" если не вышло. ВНИМАНИЕ: с 2024 YouTube часто
 // отдаёт пустой timedtext без Proof-of-Origin токена (botguard) — этот best-effort сработает
 // не на всех роликах. Если потребуется надёжность — нужен отдельный механизм (pot/headless).
-async function fetchTranscript(videoUrl, ctx = null) {
+async function fetchTranscript(videoUrl, ctx = null, { manualOnly = false } = {}) {
   const id = youTubeId(videoUrl);
   if (!id) { traceLog(ctx, "transcript.no_youtube_id"); return ""; }
   try {
@@ -519,15 +588,24 @@ async function fetchTranscript(videoUrl, ctx = null) {
     let tracks;
     try { tracks = JSON.parse(tracksJson.replace(/\\u0026/g, "&")); } catch (e) { traceLog(ctx, "transcript.caption_parse_error", { error: shortText(e.message) }); return ""; }
     if (!Array.isArray(tracks) || !tracks.length) { traceLog(ctx, "transcript.empty_tracks"); return ""; }
-    // предпочитаем ручные ru/en, затем любые ru/en, иначе первую дорожку (в т.ч. авто)
-    const pick = tracks.find((t) => /^(ru|en)/.test(t.languageCode || "") && t.kind !== "asr")
-      || tracks.find((t) => /^(ru|en)/.test(t.languageCode || "")) || tracks[0];
+    // РУЧНАЯ дорожка (не asr): сперва ru/en, затем любая не-asr. Для manualOnly возвращаем "",
+    // если ручной нет (чтобы выше подключился Whisper, а не худшие авто-сабы).
+    const manualPick = tracks.find((t) => /^(ru|en)/.test(t.languageCode || "") && t.kind !== "asr")
+      || tracks.find((t) => t.kind !== "asr");
+    let pick;
+    if (manualOnly) {
+      if (!manualPick?.baseUrl) { traceLog(ctx, "transcript.no_manual_track", { tracks: tracks.length }); return ""; }
+      pick = manualPick;
+    } else {
+      pick = manualPick || tracks.find((t) => /^(ru|en)/.test(t.languageCode || "")) || tracks[0];
+    }
     if (!pick?.baseUrl) { traceLog(ctx, "transcript.no_base_url", { tracks: tracks.length }); return ""; }
-    traceLog(ctx, "transcript.fetch_track.start", { tracks: tracks.length, language: pick.languageCode || "", kind: pick.kind || "" });
+    traceLog(ctx, "transcript.fetch_track.start", { tracks: tracks.length, language: pick.languageCode || "", kind: pick.kind || "", manualOnly });
     const xml = await fetch(pick.baseUrl).then((r) => r.text());
     const lines = [...xml.matchAll(/<text[^>]*>([\s\S]*?)<\/text>/g)]
       .map((x) => decodeEntities(x[1].replace(/<[^>]+>/g, "")).trim()).filter(Boolean);
-    const transcript = lines.join(" ").replace(/\s+/g, " ").trim().slice(0, 6000);
+    // Полный транскрипт (для чанкинга): прежний потолок 6000 рубил длинные ролики.
+    const transcript = lines.join(" ").replace(/\s+/g, " ").trim().slice(0, 60000);
     traceLog(ctx, "transcript.done", { xmlBytes: xml.length, lines: lines.length, chars: transcript.length });
     return transcript;
   } catch (e) {
@@ -583,10 +661,43 @@ function normPlausibility(p) {
   const level = ["правдоподобно", "сомнительно", "невозможно"].includes(lvl) ? lvl : "правдоподобно";
   return { level, note: String(p?.note || "") };
 }
+const MANIP_TECHNIQUE_RULES = [
+  { label: "сарказм и издёвка", re: /сарказ|изд[её]в|насмеш/i },
+  { label: "нагнетание страха/срочности", re: /страх|срочн|паник|запуг|тревож/i },
+  { label: "ложная дихотомия", re: /дихотом|ложн[а-я\s-]*выбор|или\s*\/\s*или|или\s+или|ч[её]рно-?бел/i },
+  { label: "«свои/чужие»", re: /свои\s*\/\s*чуж|свой.*чуж|мы\s+.*они|ingroup|outgroup/i },
+  { label: "навешивание ярлыков", re: /ярлык|клейм|демониз|обзыв|оскорб/i },
+  { label: "обобщения", re: /обобщ|\bвсе\b|\bвсех\b|всегда|никогда/i },
+  { label: "эмоциональное давление", re: /эмоц|давлен|жалост|возмущ|моральн|стыд|вина/i },
+  { label: "подмена понятий", re: /подмен|соломен|straw/i },
+  { label: "выдёргивание из контекста", re: /контекст|выд[её]рг/i },
+  { label: "апелляция к авторитету", re: /авторитет/i },
+  { label: "whataboutism", re: /whatabout|а\s+как\s+же|сам[аиы]\s+то/i },
+];
+function normalizeTechniqueLabel(t) {
+  const raw = String(t || "").replace(/\s+/g, " ").trim().replace(/^[-•\d.)\s]+/, "");
+  if (!raw) return "";
+  for (const rule of MANIP_TECHNIQUE_RULES) if (rule.re.test(raw)) return rule.label;
+  return raw.slice(0, 80);
+}
+function dedupTechniqueList(items, limit = 8) {
+  const seen = new Set();
+  const out = [];
+  for (const item of Array.isArray(items) ? items : []) {
+    const label = normalizeTechniqueLabel(item);
+    const key = label.toLowerCase().replace(/[«»"]/g, "");
+    if (!label || seen.has(key)) continue;
+    seen.add(key);
+    out.push(label);
+    if (limit && out.length >= limit) break;
+  }
+  return out;
+}
 function normManipulation(m) {
+  const techniques = dedupTechniqueList(m?.techniques, 8);
   return {
-    detected: !!m?.detected,
-    techniques: Array.isArray(m?.techniques) ? m.techniques.slice(0, 8).map(String) : [],
+    detected: !!m?.detected || techniques.length > 0,
+    techniques,
     slant: String(m?.slant || ""),
     note: String(m?.note || ""),
   };
@@ -671,7 +782,7 @@ async function scoutDeepSources({ claim, url, ctx = null }) {
       if (Array.isArray(parsed?.source_assessments)) assessments.push(...parsed.source_assessments);
       traceLog(ctx, "deep.scout.batch.done", { batch: i + 1, model: m, sources: rawSources.length, findings: findings.length });
     } catch (e) {
-      if (e.code === "rate_limit") throw e;
+      if (e.code === "canceled" || e.code === "rate_limit") throw e;
       traceLog(ctx, "deep.scout.batch.error", { batch: i + 1, error: shortText(e.message) });
     }
   }
@@ -787,6 +898,7 @@ async function fetchReadable(url, { timeoutMs = 8000, maxChars = 2000, ctx = nul
 
 async function verifyClaim({ claim, pageType, url, viaVideo, ctx = null, extraSources = [], extraContext = "" }) {
   traceLog(ctx, "verify.strong.start", { pageType, chars: (claim || "").length });
+  throwIfCanceled(ctx); // клиент отключился — не тратим время на поиск/чтение источников
   // ДЕТЕРМИНИРОВАННАЯ разведка открытых источников: веб-поиск (SearXNG) + Википедия параллельно.
   // Решение строится на ЭТИХ источниках, мнение модели — лишь анализ/подтверждение.
   const q = wikiQuery(claim, pageType);
@@ -1018,13 +1130,441 @@ async function extractVideoClaims(fileUri, { ctx = null, durationSeconds = 0 } =
       return result;
     } catch (e) {
       // rate_limit и отказ модели одинаковы для всех вариантов входа — нет смысла перебирать дальше.
-      if (e.code === "rate_limit" || e.code === "video_refused") throw e;
+      if (e.code === "canceled" || e.code === "rate_limit" || e.code === "video_refused") throw e;
       lastErr = e.message || String(e);
       traceLog(ctx, "video.extract.variant.error", { variant: variant.label, error: shortText(lastErr) });
       console.warn(`[video] извлечение не удалось (${variant.label}):`, lastErr);
     }
   }
   throw new Error(lastErr || "Gemini не вернул данные по видео");
+}
+
+// --- ЧАНКОВЫЙ ПУТЬ -------------------------------------------------------------------------
+
+// Ограниченная параллельность: бежим по items не более `limit` одновременно (бережём rate Gemini).
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let i = 0;
+  const worker = async () => {
+    while (true) {
+      const idx = i++;
+      if (idx >= items.length) break;
+      out[idx] = await fn(items[idx], idx);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
+}
+
+// Извлечение утверждений и сигналов подачи из ОДНОГО чанка транскрипта (дешёвый LITE, без grounding).
+async function extractChunkClaims(chunk, idx, total, topicHint, ctx) {
+  const body = {
+    contents: [{ role: "user", parts: [{ text: buildChunkExtractPrompt({ text: chunk.text, index: idx + 1, total, topicHint }) }] }],
+    generationConfig: { temperature: 0.1, maxOutputTokens: 1024, thinkingConfig: { thinkingBudget: 0 } },
+  };
+  try {
+    const { res } = await geminiFetch(body, MODELS_TEXT_LITE, { ctx, tries: 2 });
+    const data = await res.json();
+    const t = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
+    const ex = extractJson(t) || {};
+    return {
+      claims: Array.isArray(ex.claims) ? ex.claims.map(String).filter(Boolean) : [],
+      signals: Array.isArray(ex.signals) ? ex.signals.map(String).filter(Boolean) : [],
+    };
+  } catch (e) {
+    if (e.code === "canceled" || e.code === "rate_limit") throw e;
+    traceLog(ctx, "chunk.extract.error", { chunk: idx + 1, error: shortText(e.message) });
+    return { claims: [], signals: [] };
+  }
+}
+
+// Короткое «о чём ролик» для шапки (Кратко) — отдельно от вердикта. Дешёвый LITE-вызов.
+async function summarizeTranscript(text, ctx) {
+  const body = {
+    contents: [{ role: "user", parts: [{ text:
+      `Кратко опиши, О ЧЁМ этот материал (тема и суть), без оценки правдивости. Верни ТОЛЬКО валидный JSON: {"topic":"<тема в несколько слов>","summary":"<1-2 предложения>"}\n\nТекст:\n"""\n${String(text || "").slice(0, 3500)}\n"""` }] }],
+    generationConfig: { temperature: 0.2, maxOutputTokens: 256, thinkingConfig: { thinkingBudget: 0 } },
+  };
+  try {
+    const { res } = await geminiFetch(body, MODELS_TEXT_LITE, { ctx, tries: 2 });
+    const data = await res.json();
+    const t = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
+    const ex = extractJson(t) || {};
+    return { topic: String(ex.topic || ""), summary: String(ex.summary || "") };
+  } catch (e) {
+    if (e.code === "canceled" || e.code === "rate_limit") throw e;
+    traceLog(ctx, "transcript.summarize.error", { error: shortText(e.message) });
+    return { topic: "", summary: "" };
+  }
+}
+
+function transcriptFrameExcerpt(text, maxChars = 12000) {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  if (clean.length <= maxChars) return clean;
+  const part = Math.floor(maxChars / 3);
+  const midStart = Math.max(0, Math.floor(clean.length / 2 - part / 2));
+  return [
+    clean.slice(0, part),
+    clean.slice(midStart, midStart + part),
+    clean.slice(Math.max(0, clean.length - part)),
+  ].join("\n\n[...]\n\n");
+}
+
+// Смысловая сборка ролика целиком: НЕ фактчек, а рамка для итогового отчёта.
+// Чанк-проверка остаётся источником claim_checks; этот проход не даёт частным примерам
+// подменить главный тезис и формулирует alternative_view именно к позиции автора.
+async function analyzeTranscriptFrame({ text, claims = [] }, ctx) {
+  const excerpt = transcriptFrameExcerpt(text);
+  const claimList = (claims || []).slice(0, 12).map((c, i) => `${i + 1}. ${c}`).join("\n");
+  const body = {
+    contents: [{ role: "user", parts: [{ text:
+      `Это расшифровка видео. Сделай СМЫСЛОВУЮ СБОРКУ материала целиком, а НЕ фактчек.\n\n` +
+      `Фактчек отдельных утверждений уже идёт отдельно по чанкам. Твоя задача — понять, какую главную мысль автор продвигает, какие примеры лишь поддерживают её, и какой добросовестный иной взгляд нужен именно на ГЛАВНЫЙ ТЕЗИС.\n\n` +
+      `Правила:\n` +
+      `- Не выбирай главным тезисом самый проверяемый частный факт с именами, судами, книгами или цифрами, если это только пример.\n` +
+      `- alternative_view НЕ должен снова обсуждать частные claim_checks (иски, отдельные книги, личные знакомые), если они не являются сутью ролика.\n` +
+      `- Если главный тезис оценочный/философский/практический, формулируй честный контраргумент или важный нюанс, а не требование "найти источник".\n` +
+      `- Если материал в основном про фактическое событие, тогда иной взгляд может быть про недостающий контекст этого события.\n\n` +
+      `Извлечённые фактические утверждения (контекст, не обязательно суть):\n${claimList || "(нет)"}\n\n` +
+      `Расшифровка (выборка начало/середина/конец):\n"""\n${excerpt}\n"""\n\n` +
+      `Верни ТОЛЬКО валидный JSON:\n` +
+      `{"topic":"<тема в несколько слов>","summary":"<о чём ролик в 1-2 предложениях>","main_thesis":"<главный тезис автора одним предложением>","thesis_type":"opinion|factual|mixed","verification_scope":"<что в ролике проверяется источниками, а что является авторской интерпретацией>","alternative_view":{"summary":"<иной взгляд на главный тезис>","points":["<важный нюанс>"],"questions":["<вопрос к материалу>"]}}` }] }],
+    generationConfig: { temperature: 0.2, maxOutputTokens: 1024, thinkingConfig: { thinkingBudget: 0 } },
+  };
+  try {
+    traceLog(ctx, "transcript.frame.start", { chars: excerpt.length, claims: claims.length });
+    const { res } = await geminiFetch(body, MODELS_TEXT_LITE, { ctx, tries: 2 });
+    const data = await res.json();
+    const t = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
+    const ex = extractJson(t) || {};
+    const frame = {
+      topic: shortText(ex.topic, 160),
+      summary: shortText(ex.summary, 500),
+      main_thesis: shortText(ex.main_thesis, 420),
+      thesis_type: ["opinion", "factual", "mixed"].includes(String(ex.thesis_type || "").toLowerCase()) ? String(ex.thesis_type).toLowerCase() : "",
+      verification_scope: shortText(ex.verification_scope, 500),
+      alternative_view: normAlternativeView(ex.alternative_view),
+    };
+    traceLog(ctx, "transcript.frame.done", { topic: shortText(frame.topic, 80), thesis: shortText(frame.main_thesis, 80), alt: !!frame.alternative_view });
+    return frame;
+  } catch (e) {
+    if (e.code === "canceled" || e.code === "rate_limit") throw e;
+    traceLog(ctx, "transcript.frame.error", { error: shortText(e.message) });
+    return { topic: "", summary: "", main_thesis: "", thesis_type: "", verification_scope: "", alternative_view: null };
+  }
+}
+
+function applyVideoFrame(result, frame) {
+  if (!result || !frame) return result;
+  if (frame.alternative_view) result.alternative_view = frame.alternative_view;
+  if (frame.main_thesis) result.video_main_thesis = frame.main_thesis;
+  if (frame.thesis_type) result.video_thesis_type = frame.thesis_type;
+  if (frame.verification_scope) result.expected_evidence = frame.verification_scope;
+  return result;
+}
+
+// Разбор ПОДАЧИ/РИТОРИКИ по тексту транскрипта — ОТДЕЛЬНО от поклаимовой проверки фактов.
+// Нужен потому, что чанк-проверка видит только сухие извлечённые факты и теряет тон/манипуляции
+// (сарказм, нагнетание, ярлыки). Этот проход смотрит на язык целиком и возвращает названные приёмы.
+async function analyzePresentation(text, ctx) {
+  const body = {
+    contents: [{ role: "user", parts: [{ text:
+      `Это расшифровка видео. Оцени ТОЛЬКО ПОДАЧУ И РИТОРИКУ (КАК говорят), НЕ факты. Назови КОНКРЕТНЫЕ приёмы манипуляции/пропаганды, если они есть: сарказм и издёвка, эмоциональное давление, нагнетание страха/срочности, обобщения, навешивание ярлыков, ложная дихотомия, апелляция к эмоциям, «свои/чужие». Укажи НАПРАВЛЕННОСТЬ: чью позицию текст продвигает или против кого настраивает. Если приёмов нет — detected=false. Не делай выводов о честности/личности по тону.\n\nВерни ТОЛЬКО валидный JSON: {"detected":true|false,"techniques":["<приём>"],"slant":"<против кого/что продвигает или 'нейтрально'>","note":"<кратко как именно>","signals":["<короткое НАЗВАНИЕ приёма, не цитата>"]}\n\nРасшифровка:\n"""\n${String(text || "").slice(0, 12000)}\n"""` }] }],
+    generationConfig: { temperature: 0.2, maxOutputTokens: 768, thinkingConfig: { thinkingBudget: 0 } },
+  };
+  try {
+    const { res } = await geminiFetch(body, MODELS_TEXT_LITE, { ctx, tries: 2 });
+    const data = await res.json();
+    const t = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
+    const ex = extractJson(t) || {};
+    const signals = dedupTechniqueList(ex.signals, 8);
+    traceLog(ctx, "presentation.done", { detected: !!ex.detected, techniques: (ex.techniques || []).length, signals: signals.length });
+    return { manipulation: normManipulation(ex), signals };
+  } catch (e) {
+    if (e.code === "canceled" || e.code === "rate_limit") throw e;
+    traceLog(ctx, "presentation.error", { error: shortText(e.message) });
+    return { manipulation: null, signals: [] };
+  }
+}
+
+// Опциональный Gemini-видеопроход ТОЛЬКО ради визуальных сигналов (см. VISUAL_SIGNALS).
+async function fetchVisualSignals(fileUri, { ctx, durationSeconds }) {
+  const longVideo = durationSeconds === 0 || durationSeconds > 300;
+  const fps = durationSeconds > 1800 ? 0.1 : 0.2;
+  const videoMetadata = longVideo ? { videoMetadata: { fps } } : {};
+  const generationConfig = { temperature: 0.1, maxOutputTokens: 1024, thinkingConfig: { thinkingBudget: 0 } };
+  if (longVideo) generationConfig.mediaResolution = "MEDIA_RESOLUTION_LOW";
+  const body = {
+    contents: [{ role: "user", parts: [{ text: buildVisualSignalsPrompt() }, { file_data: { file_uri: fileUri }, ...videoMetadata }] }],
+    generationConfig,
+  };
+  try {
+    traceLog(ctx, "visual.signals.start", { fileUri, longVideo });
+    const { res } = await geminiFetch(body, MODELS_VIDEO, { ctx, tries: 1, timeoutMs: longVideo ? 200000 : 90000 });
+    const data = await res.json();
+    const t = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
+    const ex = extractJson(t) || {};
+    const signals = dedupTechniqueList(ex.signals, 8);
+    traceLog(ctx, "visual.signals.done", { signals: signals.length });
+    return signals;
+  } catch (e) {
+    if (e.code === "canceled" || e.code === "rate_limit") throw e;
+    traceLog(ctx, "visual.signals.error", { error: shortText(e.message) });
+    return [];
+  }
+}
+
+// Проверка утверждений ЧАНКАМИ: бьём на батчи (≤CHUNK_CLAIMS), каждый — отдельная grounded-проверка
+// (verifyClaim сам тянет источники), затем сливаем все вердикты в один через mergeChunkResults.
+async function verifyChunked({ claims, topic, url, ctx }) {
+  const batches = [];
+  for (let i = 0; i < claims.length && batches.length < MAX_VERIFY_CHUNKS; i += CHUNK_CLAIMS) {
+    batches.push(claims.slice(i, i + CHUNK_CLAIMS));
+  }
+  traceLog(ctx, "chunk.verify.start", { batches: batches.length, claims: claims.length, concurrency: VERIFY_CONCURRENCY });
+  // ПАРАЛЛЕЛЬНО (ограниченно VERIFY_CONCURRENCY): grounded-проверки независимы, ротация ключей их разводит.
+  // Сбой одного батча (в т.ч. rate_limit) не валит остальные — частичный результат лучше отказа.
+  let rateLimited = false;
+  const settled = await mapLimit(batches, VERIFY_CONCURRENCY, async (batch, i) => {
+    const claimText = `Тема видео: ${topic || "не определена"}\nУтверждения из видео (часть ${i + 1}/${batches.length}):\n` +
+      batch.map((c, j) => `${j + 1}. ${c}`).join("\n");
+    try {
+      const r = await verifyClaim({ claim: claimText, pageType: "video", url, viaVideo: true, ctx });
+      traceLog(ctx, "chunk.verify.batch.done", { batch: i + 1, verdict: r.verdict, confidence: r.confidence });
+      return r;
+    } catch (e) {
+      if (e.code === "canceled") throw e; // отмена клиента — рвём всю чанк-проверку, не доедая батчи
+      if (e.code === "rate_limit") rateLimited = true;
+      traceLog(ctx, "chunk.verify.batch.error", { batch: i + 1, error: shortText(e.message) });
+      return null;
+    }
+  });
+  const results = settled.filter(Boolean);
+  if (!results.length) {
+    if (rateLimited) { const err = new Error("Лимит Gemini при чанк-проверке"); err.code = "rate_limit"; throw err; }
+    throw new Error("Чанк-проверка не дала ни одного результата");
+  }
+  return mergeChunkResults(results, { topic });
+}
+
+// --- слияние результатов чанков в один совокупный вердикт -----------------------------------
+function dedupStrings(arr, limit = 0) {
+  const seen = new Set();
+  const out = [];
+  for (const x of arr || []) {
+    const s = String(x || "").replace(/\s+/g, " ").trim();
+    const k = s.toLowerCase();
+    if (s && !seen.has(k)) { seen.add(k); out.push(s); }
+  }
+  return limit ? out.slice(0, limit) : out;
+}
+function mostCommonVerdict(results) {
+  const c = {};
+  for (const r of results) c[r.verdict] = (c[r.verdict] || 0) + 1;
+  return Object.entries(c).sort((a, b) => b[1] - a[1])[0]?.[0] || "не_подтверждено";
+}
+function topVerifiability(results) {
+  const c = {};
+  for (const r of results) if (r.verifiability) c[r.verifiability] = (c[r.verifiability] || 0) + 1;
+  return Object.entries(c).sort((a, b) => b[1] - a[1])[0]?.[0] || "public_verifiable";
+}
+const PLAUS_RANK = { "невозможно": 2, "сомнительно": 1, "правдоподобно": 0 };
+function worstPlausibility(results) {
+  let worst = { level: "правдоподобно", note: "" };
+  for (const r of results) {
+    const p = r.plausibility || {};
+    if ((PLAUS_RANK[p.level] ?? 0) > (PLAUS_RANK[worst.level] ?? 0)) worst = p;
+  }
+  return { level: worst.level || "правдоподобно", note: String(worst.note || "") };
+}
+function avgPrior(results) {
+  const xs = results.map((r) => r.prior_plausibility).filter((n) => Number.isFinite(n));
+  return xs.length ? Math.round(xs.reduce((a, b) => a + b, 0) / xs.length) : null;
+}
+function mergeAlternativeViews(results) {
+  const summary = results.map((r) => r.alternative_view?.summary).filter(Boolean)[0] || "";
+  const points = dedupStrings(results.flatMap((r) => r.alternative_view?.points || []), 3);
+  const questions = dedupStrings(results.flatMap((r) => r.alternative_view?.questions || []), 3);
+  if (!summary && !points.length && !questions.length) return null;
+  return { summary, points, questions };
+}
+function mergeConsensus(results) {
+  const cons = results.map((r) => r.consensus).filter(Boolean);
+  if (!cons.length) return null;
+  const positions = [];
+  const seen = new Set();
+  for (const c of cons) for (const p of c.positions || []) {
+    const k = (p.stance || "").toLowerCase();
+    if (p.stance && !seen.has(k)) { seen.add(k); positions.push(p); }
+  }
+  const states = cons.map((c) => c.state);
+  const state = states.includes("противоречие") ? "противоречие" : states.includes("согласие") ? "согласие" : "мало_данных";
+  const conclusion = cons.map((c) => c.conclusion).filter(Boolean)[0] || "";
+  return { state, positions: positions.slice(0, 6), conclusion };
+}
+
+function mergeChunkResults(results, { topic = "" } = {}) {
+  // источники: слить все, заново оценить тиры/независимость по объединённому набору
+  let mergedSources = [];
+  for (const r of results) mergedSources = mergeSources(mergedSources, r.sources || []);
+  const { sources, quality } = rateSources(mergedSources);
+
+  // claim_checks: объединить, дедуп по тексту, отсортировать (сначала тревожное/red), показать больше
+  const ccMap = new Map();
+  for (const r of results) for (const c of (r.claim_checks || [])) {
+    const key = String(c.claim || "").toLowerCase().replace(/\s+/g, " ").trim();
+    if (key && !ccMap.has(key)) ccMap.set(key, c);
+  }
+  const sigOrder = { red: 0, yellow: 1, green: 2 };
+  const claim_checks = [...ccMap.values()]
+    .sort((a, b) => (sigOrder[a.signal] ?? 1) - (sigOrder[b.signal] ?? 1))
+    .slice(0, 14);
+
+  // манипуляции: объединить техники, slant — самый частый ненейтральный
+  const techniquePool = [];
+  let detected = false;
+  const slants = {};
+  const notes = [];
+  for (const r of results) {
+    const m = r.manipulation || {};
+    if (m.detected) detected = true;
+    techniquePool.push(...(m.techniques || []));
+    if (m.slant && !/нейтрал/i.test(m.slant)) slants[m.slant] = (slants[m.slant] || 0) + 1;
+    if (m.note) notes.push(m.note);
+  }
+  const slant = Object.entries(slants).sort((a, b) => b[1] - a[1])[0]?.[0] || "нейтрально";
+  const manipulation = { detected, techniques: dedupTechniqueList(techniquePool, 8), slant, note: dedupStrings(notes, 2).join(" ") };
+
+  const plausibility = worstPlausibility(results);
+  const verifiability = topVerifiability(results);
+
+  // согласованность верхнего вердикта с claim-уровнем (тот самый баг «Скорее правда» при слабых claim'ах)
+  const ccNorm = claim_checks.map((c) => c.verdict);
+  const ccPositive = ccNorm.filter((v) => ["подтверждено", "скорее_правда"].includes(v)).length;
+  const ccWeak = ccNorm.filter((v) => ["опровергнуто", "не_подтверждено"].includes(v)).length;
+  const ccRefuted = ccNorm.filter((v) => v === "опровергнуто").length;
+
+  const ccTotal = ccPositive + ccWeak;
+  const ccRed = claim_checks.filter((c) => c.signal === "red").length;
+  // Калибровка: тянем верхнюю уверенность к ДОЛЕ подтверждённых утверждений, чтобы «большинство»
+  // не выкручивало балл до 95-100 при наличии слабых. Присутствие прямо опровергнутого или
+  // красного claim'а не даёт ставить «идеально подтверждено» (макс. «скорее правда»).
+  let confidence = Math.round(results.reduce((acc, r) => acc + (r.confidence || 0), 0) / results.length);
+  if (ccTotal >= 3) {
+    const ratio = ccPositive / ccTotal;
+    confidence = Math.round(confidence * 0.45 + ratio * 100 * 0.55);
+  }
+  if (ccTotal >= 3 && ccWeak > ccPositive) confidence = Math.min(confidence, 40);
+  if (ccRefuted > 0 || ccRed > 0) confidence = Math.min(confidence, 70);
+  const score10 = Math.round(confidence / 10);
+
+  let verdict = reconcileVerdict(mostCommonVerdict(results), score10, quality, plausibility);
+  if (ccTotal >= 3 && ccWeak > ccPositive && ["подтверждено", "скорее_правда"].includes(verdict)) {
+    verdict = ccRefuted >= ccPositive && (quality.byStance?.contradicts || 0) > 0 ? "опровергнуто" : "не_подтверждено";
+  }
+  // прямое опровержение/красный среди claim'ов → не «идеально подтверждено»
+  if ((ccRefuted > 0 || ccRed > 0) && verdict === "подтверждено") verdict = "скорее_правда";
+  if (ccTotal >= 3 && ccPositive > ccWeak && verdict === "не_подтверждено" && (quality.distinctDomains || 0) > 0) {
+    verdict = "скорее_правда";
+  }
+  traceLog(null, "chunk.merge", { verdict, score10, confidence, ccPositive, ccWeak, claimChecks: claim_checks.length, sources: sources.length });
+
+  const base = {
+    verdict, confidence, score10,
+    polarized: results.some((r) => r.polarized),
+    verifiability,
+    prior_plausibility: avgPrior(results),
+    evidence_origin: results.map((r) => r.evidence_origin).find(Boolean) || "",
+    expected_evidence: results.map((r) => r.expected_evidence).filter(Boolean)[0] || "",
+    claim: (topic ? `Разбор видео: ${topic}` : results[0]?.claim || "").slice(0, 400),
+    summary: results.map((r) => r.summary).filter(Boolean)[0] || "",
+    reason: dedupStrings(results.map((r) => r.reason).filter(Boolean), 3).join(" "),
+    red_flags: dedupStrings(results.flatMap((r) => r.red_flags || []), 8),
+    plausibility,
+    manipulation,
+    consensus: mergeConsensus(results),
+    alternative_view: mergeAlternativeViews(results),
+    sources: sources.length ? sources : [{ title: "Независимых источников не найдено", url: "", tier: "anonymous", tier_label: "Неизвестный" }],
+    source_quality: quality,
+    source_note: results.map((r) => r.source_note).filter(Boolean)[0] || "",
+    what_would_change: results.map((r) => r.what_would_change).filter(Boolean)[0] || "",
+    mock: false, fromBase: false, model: results.map((r) => r.model).find(Boolean) || null,
+  };
+  const user_signals = {
+    green: dedupStrings(results.flatMap((r) => r.user_signals?.green || []), 4),
+    yellow: dedupStrings(results.flatMap((r) => r.user_signals?.yellow || []), 5),
+    red: dedupStrings(results.flatMap((r) => r.user_signals?.red || []), 5),
+  };
+  return attachUserFields(base, { user_signals, claim_checks });
+}
+
+// Разбор через ТРАНСКРИПТ: нарезка → извлечение по чанкам → приоритизация → чанк-проверка → слияние.
+async function analyzeViaTranscript({ transcriptData, fileUri, url, durationSeconds, ctx }) {
+  const { text, segments = [], source = "transcript" } = transcriptData;
+  traceLog(ctx, "video.transcript_pipeline.start", { source, chars: text.length, segments: segments.length });
+  const chunks = chunkTranscript({ text, segments }, { maxChars: CHUNK_CHARS, maxChunks: MAX_CHUNKS });
+  if (!chunks.length) throw new Error("Пустая нарезка транскрипта");
+
+  // извлечение по чанкам (LITE, без grounding) с ограниченной параллельностью
+  const perChunk = await mapLimit(chunks, EXTRACT_CONCURRENCY, (ch, i) => extractChunkClaims(ch, i, chunks.length, "", ctx));
+  const rawClaims = perChunk.flatMap((c) => c.claims);
+  let signals = dedupTechniqueList(perChunk.flatMap((c) => c.signals), 10);
+  const claims = rankAndDedupClaims(rawClaims, { cap: MAX_VERIFY_CHUNKS * CHUNK_CLAIMS });
+  traceLog(ctx, "video.transcript_pipeline.extracted", { chunks: chunks.length, rawClaims: rawClaims.length, claims: claims.length, signals: signals.length });
+
+  // параллельно: смысловая рамка ролика целиком + разбор подачи/риторики по тексту
+  const [frame, pres] = await Promise.all([
+    analyzeTranscriptFrame({ text, claims }, ctx),
+    analyzePresentation(text, ctx),
+  ]);
+  let topic = frame.topic || "";
+  let summary = frame.summary || "";
+  if (!topic && !summary) {
+    const fallback = await summarizeTranscript(text, ctx);
+    topic = fallback.topic;
+    summary = fallback.summary;
+  }
+  // подача = названные приёмы из риторического прохода (чистые); сырые сигналы из чанк-извлечения —
+  // лишь фолбэк, если риторический проход ничего не дал (иначе задвоение по словоформам).
+  let shownSignals = pres.signals.length ? pres.signals.slice(0, 12) : signals;
+
+  if (!claims.length) {
+    return videoNoClaims({ topic, summary: summary || text.slice(0, 280), signals: shownSignals, model: null });
+  }
+
+  // опциональный визуальный проход (Gemini смотрит ролик) — только ради визуальных сигналов
+  if (VISUAL_SIGNALS) {
+    try {
+      const vis = await fetchVisualSignals(fileUri, { ctx, durationSeconds });
+      if (vis.length) shownSignals = dedupTechniqueList([...shownSignals, ...vis], 14);
+    } catch (e) { if (e.code === "rate_limit") throw e; }
+  }
+
+  // проверка: чанками с merge либо одним проходом (по конфигу CHUNK_VERIFY)
+  let result;
+  if (CHUNK_VERIFY) {
+    result = await verifyChunked({ claims, topic, url, ctx });
+  } else {
+    const claimText = `Тема видео: ${topic || "не определена"}\nУтверждения из видео:\n` + claims.map((c, i) => `${i + 1}. ${c}`).join("\n");
+    const scout = await scoutDeepSources({ claim: claimText, url, ctx });
+    result = await verifyClaim({ claim: claimText, pageType: "video", url, viaVideo: true, ctx, extraSources: scout.sources, extraContext: scout.context });
+  }
+
+  // подача/манипуляции — из риторического прохода (он смотрел язык целиком), а не из факт-проверки
+  if (pres.manipulation && (pres.manipulation.detected || !result.manipulation?.detected)) {
+    result.manipulation = pres.manipulation;
+  }
+  applyVideoFrame(result, frame);
+  result.isVideo = true;
+  result.video_summary = summary || topic || "";
+  result.video_claims = claims;
+  result.video_signals = shownSignals;
+  result.video_source = source;
+  result.video_model = null;
+  const videoDesc = (summary || topic || "").trim();
+  if (videoDesc) result.summary = videoDesc.slice(0, 400);
+  traceLog(ctx, "video.transcript_pipeline.done", { verdict: result.verdict, confidence: result.confidence, claims: claims.length, source });
+  return result;
 }
 
 // Видео: шаг A — извлечь утверждения из ролика; шаг B — проверить их по веб-источникам.
@@ -1039,6 +1579,30 @@ async function analyzeVideo({ videoUrl, url, claim = "", ctx = null }) {
   // Длина ролика → выбор качества/скорости обработки в extractVideoClaims (длинные в LOW + низкий fps).
   const durationSeconds = await fetchVideoDuration(videoUrl, ctx);
 
+  // --- ОСНОВНОЙ ПУТЬ: надёжный транскрипт → чанки → извлечение → чанк-проверка ---
+  // Порядок источников по принципу «бесплатно и качественно → дорого → как-нибудь»:
+  //   1) РУЧНЫЕ субтитры YouTube — мгновенно и без потери качества (когда автор их выложил);
+  //   2) Whisper-сайдкар — транскрибирует аудио (авто-сабы YouTube обычно ХУЖЕ Whisper);
+  //   3) ЛЮБЫЕ субтитры, включая авто — последний фолбэк.
+  // Получили транскрипт — идём чанковым путём; при сбое внутри него откатываемся на видеопросмотр.
+  let transcriptData = null;
+  const manualSubs = await fetchTranscript(videoUrl, ctx, { manualOnly: true });
+  if (manualSubs) transcriptData = { text: manualSubs, segments: [], source: "subtitles" };
+  if (!transcriptData) transcriptData = await transcribeYouTube(videoUrl, { ctx, log: traceLog });
+  if (!transcriptData) {
+    const anySubs = await fetchTranscript(videoUrl, ctx);
+    if (anySubs) transcriptData = { text: anySubs, segments: [], source: "timedtext" };
+  }
+  if (transcriptData?.text) {
+    try {
+      return await analyzeViaTranscript({ transcriptData, fileUri, url, durationSeconds, ctx });
+    } catch (e) {
+      if (e.code === "canceled" || e.code === "rate_limit") throw e;
+      traceLog(ctx, "video.transcript_pipeline.failed", { error: shortText(e.message) });
+      // падаем на прежний путь (Gemini смотрит ролик) ниже
+    }
+  }
+
   let topic = "", claims = [], vsummary = "", signals = [], exErr = "", exCode = "", videoModel = null;
   try {
     const ex = await extractVideoClaims(fileUri, { ctx, durationSeconds });
@@ -1048,7 +1612,7 @@ async function analyzeVideo({ videoUrl, url, claim = "", ctx = null }) {
     signals = ex.signals;
     vsummary = ex.summary;
   } catch (e) {
-    if (e.code === "rate_limit") throw e;
+    if (e.code === "canceled" || e.code === "rate_limit") throw e;
     exErr = e.message || String(e);
     exCode = e.code || "";
     traceLog(ctx, "video.extract.failed", { error: shortText(exErr), code: exCode });
@@ -1124,9 +1688,18 @@ async function callGemini(payload, ctx = null) {
   return verifyClaim({ claim: payload.claim, pageType: payload.pageType, url: payload.url, ctx });
 }
 
-async function verifyTelegramPayload({ payload, client, traceMeta = {} }) {
+async function verifyTelegramPayload({ payload, client, traceMeta = {}, onStage } = {}) {
   const traceId = `tg-${makeTraceId()}`;
+  const startMs = Date.now();
   const ctx = { traceId, client };
+  // Heartbeat: print every pipeline stage to the backend console (regardless of
+  // SANITY_TRACE_CONSOLE) so the operator can see the analysis is alive, and
+  // forward stages to the bot for the in-chat progress message.
+  ctx.onStage = (stage, detail, ms) => {
+    const secs = ((ms ?? (Date.now() - startMs)) / 1000).toFixed(1);
+    console.log(`[telegram ${traceId}] ${stage} (+${secs}s)`);
+    if (typeof onStage === "function") { try { onStage(stage, detail, ms); } catch { /* best-effort */ } }
+  };
   traceCreate(traceId, traceMeta);
   try {
     const { url = "", pageType = "generic", claim = "", videoUrl = "" } = payload || {};
@@ -1154,7 +1727,12 @@ async function verifyTelegramPayload({ payload, client, traceMeta = {} }) {
 app.post("/verify", requireAccess, async (req, res) => {
   const body = req.body || {};
   const traceId = shortText(body.requestId || req.get("X-Sanity-Request-Id") || makeTraceId(), 80);
-  const ctx = { traceId, client: req.sanityClient };
+  // Отмена на бэкенде: если клиент отключился до ответа (перезагрузка/редирект/закрытая вкладка,
+  // отменённый lifeline-fetch расширения) — обрываем весь пайплайн через ctx.signal, чтобы не
+  // дожигать квоту Gemini. "close" при нормальном ответе уже наступает после end() → writableEnded.
+  const ac = new AbortController();
+  res.on("close", () => { if (!res.writableEnded) ac.abort(); });
+  const ctx = { traceId, client: req.sanityClient, signal: ac.signal };
   traceCreate(traceId, {
     client: req.sanityClient?.label || "",
     host: hostLabel(body.url),
@@ -1176,13 +1754,20 @@ app.post("/verify", requireAccess, async (req, res) => {
     traceDone(ctx, "done", { verdict: verdict.verdict, confidence: verdict.confidence, model: verdict.model || verdict.video_model || null });
     res.json({ ...verdict, requestId: traceId, ...tracePayload(req, traceId) });
   } catch (e) {
+    if (e.code === "canceled") {
+      // Клиент уже отключился — отвечать некому; просто фиксируем отмену в трейсе.
+      traceDone(ctx, "canceled", { code: "canceled" });
+      console.warn(`[verify] отменено клиентом (${traceId})`);
+      return;
+    }
     if (e.code === "rate_limit") {
       traceDone(ctx, "error", { code: "rate_limit", error: shortText(e.message) });
-      return res.status(429).json({ error: e.message, code: "rate_limit", requestId: traceId, ...tracePayload(req, traceId) });
+      if (!res.writableEnded) return res.status(429).json({ error: e.message, code: "rate_limit", requestId: traceId, ...tracePayload(req, traceId) });
+      return;
     }
     traceDone(ctx, "error", { error: shortText(e.message || e) });
     console.error("[verify]", e.message);
-    res.status(502).json({ error: String(e.message || e), requestId: traceId, ...tracePayload(req, traceId) });
+    if (!res.writableEnded) res.status(502).json({ error: String(e.message || e), requestId: traceId, ...tracePayload(req, traceId) });
   }
 });
 
@@ -1190,5 +1775,13 @@ app.listen(PORT, () => {
   console.log(`Sanity-бэкенд слушает http://localhost:${PORT}`);
   console.log(`Проверка: ${MODELS_TEXT_STRONG.join(" → ")} | Видео-просмотр: ${MODELS_VIDEO.join(" → ")} | Ключей: ${KEYS.length}`);
   console.log(`Веб-поиск (SearXNG): ${SEARXNG_URLS.join(", ")} | + Википедия (ru,en) | Базы нет (каждый запрос — свежий анализ)`);
-  startTelegramBot({ verify: verifyTelegramPayload });
+  const tgCfg = telegramConfig();
+  const tg = startTelegramBot({ verify: verifyTelegramPayload });
+  if (tg.enabled) {
+    console.log(`Telegram-бот: ВКЛЮЧЁН, polling | publicGroups=${tgCfg.publicGroups} | allowlist=${tgCfg.allowed.size || "нет"}`);
+  } else if (tgCfg.enabled) {
+    console.log("Telegram-бот: TELEGRAM_BOT_ENABLED=1, но не запущен — проверьте TELEGRAM_BOT_TOKEN.");
+  } else {
+    console.log("Telegram-бот: выключен (TELEGRAM_BOT_ENABLED не задан).");
+  }
 });

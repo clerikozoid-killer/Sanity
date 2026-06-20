@@ -11,6 +11,16 @@ node_modules/
 kupol-backend/data/
 *.log
 
+# Internal working notes (session handoff, not for publication)
+HANDOFF.md
+
+# Heavy icon source renders (final icons are committed; sources only needed to regenerate)
+kupol-backend/icons/
+
+# Generated test artifacts (the harness test-tricky.mjs is kept; its outputs are not)
+kupol-backend/test-tricky-report*.md
+kupol-backend/test-tricky-results*.json
+
 # Local/generated analysis artifacts
 graphify-out/
 .codegraph/

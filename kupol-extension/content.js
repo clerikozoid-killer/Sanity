@@ -101,25 +101,26 @@
     return s.length > 25 ? s : "";
   }
 
-  // ---- спираль (мысль) ----
-  function spiralD(cx, cy, rMax, turns, steps = 120, B = 0.18) {
-    const tMax = turns * 2 * Math.PI, scale = rMax / Math.exp(B * tMax);
-    let d = "";
-    for (let i = 0; i <= steps; i++) {
-      const t = (i / steps) * tMax, r = scale * Math.exp(B * t), a = -t;
-      d += (i ? "L" : "M") + (cx + r * Math.cos(a)).toFixed(2) + " " + (cy + r * Math.sin(a)).toFixed(2) + " ";
-    }
-    return d;
-  }
-  const SPIRAL = spiralD(18, 18, 13, 2.6);
-  function spiralSvg(cls) {
-    return `<svg class="${cls}" width="26" height="26" viewBox="0 0 36 36">
-      <path d="${SPIRAL}" fill="none" stroke="url(#sg)" stroke-width="3.6" stroke-linecap="round"/>
-      <circle cx="31" cy="18" r="2.6" fill="#6366F1"/>
-      <defs><linearGradient id="sg" x1="0" y1="0" x2="1" y2="1">
-        <stop offset="0" stop-color="#22D3EE"/><stop offset=".55" stop-color="#3B82F6"/><stop offset="1" stop-color="#6366F1"/>
-      </linearGradient></defs></svg>`;
-  }
+  // ---- компас истины ----
+  // Циферблат — статичная картинка (icons/compass-dial.png, без стрелки), стрелка — вектор поверх:
+  // крутится при анализе и встаёт на деление вердикта. Стрелка отрисована в стиле оригинала.
+  const DIAL_URL = chrome.runtime.getURL("icons/compass-dial.png");
+  // Угол стрелки (0° = вверх, на «Truth/Правду»; по часовой стрелке). Деления циферблата:
+  // Truth↑ Disput→ Lie↓ Fraud←. Углы знаковые — стрелка идёт кратчайшим путём.
+  const ANG = {
+    подтверждено: 0, скорее_правда: -18, спорно: 90,
+    не_подтверждено: 132, опровергнуто: 180, манипуляция: -90,
+  };
+  const NEEDLE = `<svg class="ndl" viewBox="0 0 100 100" aria-hidden="true">
+      <polygon points="50,15 43,50 50,50" fill="#5aa0ff"/>
+      <polygon points="50,15 57,50 50,50" fill="#2f6fd6"/>
+      <polygon points="50,85 43,50 50,50" fill="#6b7480"/>
+      <polygon points="50,85 57,50 50,50" fill="#3a4250"/>
+      <circle cx="50" cy="50" r="7.5" fill="#e3e6eb" stroke="#b3bac6" stroke-width="1.1"/>
+      <circle cx="50" cy="50" r="3.4" fill="#fff"/><circle cx="50" cy="50" r="1.4" fill="#9aa1ad"/>
+    </svg>`;
+  // size = "orbcmp" (44px, кликабельный орб) | "pillcmp" (26px, внутри пилюли)
+  function compass(size, state = "") { return `<div class="cmp ${size} ${state}">${NEEDLE}</div>`; }
 
   // ---- UI (Shadow DOM) ----
   const hostEl = document.createElement("div");
@@ -128,16 +129,17 @@
   const root = hostEl.attachShadow({ mode: "open" });
   root.innerHTML = `
     <style>
-      @keyframes sp-rot { to { transform: rotate(360deg) } }
-      @keyframes sp-pulse { 0%,100% { transform: scale(1) } 50% { transform: scale(1.08) } }
+      @keyframes cmp-spin { to { transform: rotate(360deg) } }
       * { box-sizing: border-box; font-family: ui-sans-serif, system-ui, sans-serif }
-      .orb { width:44px; height:44px; border-radius:50%; background:#fff; border:1px solid #DCE3EA;
-        box-shadow:0 4px 16px #0e1b2a22; cursor:pointer; display:flex; align-items:center; justify-content:center;
-        transition:box-shadow .15s, transform .15s }
-      .orb:hover { box-shadow:0 6px 22px #0e1b2a33; transform:translateY(-1px) }
-      .orb svg { display:block }
-      .idle svg { animation: sp-rot 7s linear infinite }
-      .think svg { animation: sp-rot 1.1s linear infinite }
+      .cmp { position:relative; background-image:url(${DIAL_URL}); background-size:contain;
+        background-repeat:no-repeat; background-position:center; cursor:pointer }
+      .cmp .ndl { position:absolute; left:0; top:0; width:100%; height:100%; display:block;
+        transform-origin:50% 50%; transition:transform 1.25s cubic-bezier(.2,1.3,.3,1) }
+      .orbcmp { width:44px; height:44px; filter:drop-shadow(0 4px 12px #0e1b2a38); transition:transform .15s }
+      .orbcmp:hover { transform:translateY(-1px) }
+      .pillcmp { width:26px; height:26px; flex-shrink:0 }
+      .cmp.idle .ndl { animation: cmp-spin 8s linear infinite }
+      .cmp.think .ndl { animation: cmp-spin 1s linear infinite; transition:none }
       .pill { display:flex; align-items:center; gap:8px; padding:9px 13px; border-radius:22px;
         background:#fff; border:1px solid #D6DEE5; box-shadow:0 4px 16px #0e1b2a22; cursor:pointer;
         font-size:13px; font-weight:600; color:${INK}; max-width:300px }
@@ -209,6 +211,9 @@
       .logline b { color:#334155; font-weight:600 }
       .err { color:#B91C1C }
       .foot { margin-top:10px; border-top:1px solid #EEF1F4; padding-top:8px; font-size:10.5px; color:#9AA4B2; line-height:1.4 }
+      .moreBtn { display:inline-block; background:none; border:none; padding:2px 0; margin:0 0 8px; cursor:pointer; font-size:12px; font-weight:600; color:#64748B }
+      .moreBtn:hover { color:#334155 }
+      .moreBox { margin:0 0 2px }
       .x { position:absolute; top:10px; right:12px; cursor:pointer; color:#94A3B8; font-size:18px; line-height:1 }
     </style>
     <div id="anchor"></div>
@@ -222,6 +227,8 @@
   let traceTimer = null;
   let activeRequestId = "";
   let activeTrace = [];
+  let lifelinePort = null;
+  let lifelineBeat = null;
 
   const STAGES = {
     "request.start": "запрос принят",
@@ -242,6 +249,9 @@
     "transcript.fetch_track.start": "загружаю дорожку субтитров",
     "transcript.done": "субтитры получены",
     "transcript.no_caption_tracks": "субтитры не найдены",
+    "transcript.frame.start": "собираю смысл ролика",
+    "transcript.frame.done": "смысл ролика собран",
+    "transcript.frame.error": "смысловая сборка не удалась",
     "video.verify_claims.start": "проверяю утверждения по источникам",
     "web.search.start": "ищу источники в открытом вебе",
     "web.search.done": "веб-источники найдены",
@@ -265,6 +275,28 @@
   function stopTracePolling() {
     if (traceTimer) clearInterval(traceTimer);
     traceTimer = null;
+  }
+  // «Lifeline»-порт держит проверку привязанной к этой странице. Пока порт открыт — запрос
+  // в service worker жив; рвём порт (уход со страницы, перезагрузка, редирект, новый запрос) —
+  // SW отменяет fetch, серверное соединение закрывается, и слот in-flight освобождается сразу.
+  // Полный reload/redirect рвут порт автоматически (контекст контента уничтожается); SPA-навигация
+  // (YouTube) контент не уничтожает — там порт закрывает showIdle() через onNav().
+  function openLifeline(requestId) {
+    closeLifeline();
+    try {
+      lifelinePort = chrome.runtime.connect({ name: "verify-lifeline" });
+      lifelinePort.postMessage({ requestId });
+      // Heartbeat: MV3 усыпляет service worker после ~30с без событий, обрывая канал ответа
+      // («message channel closed before a response was received»). Пинги по порту сбрасывают
+      // таймер простоя и держат SW живым всю длинную проверку (часовые видео).
+      lifelineBeat = setInterval(() => {
+        try { lifelinePort.postMessage({ ping: Date.now() }); } catch { /* порт уже закрыт */ }
+      }, 20000);
+    } catch { lifelinePort = null; }
+  }
+  function closeLifeline() {
+    if (lifelineBeat) { clearInterval(lifelineBeat); lifelineBeat = null; }
+    if (lifelinePort) { try { lifelinePort.disconnect(); } catch { /* уже закрыт */ } lifelinePort = null; }
   }
   function detailText(detail) {
     if (!detail || typeof detail !== "object") return "";
@@ -304,9 +336,10 @@
   // ---- состояния ----
   function showIdle() {
     stopTracePolling();
+    closeLifeline();
     activeRequestId = "";
     closePopovers();
-    anchor.innerHTML = `<div class="orb idle" id="orb" title="Sanity — проверить">${spiralSvg("s")}</div>`;
+    anchor.innerHTML = `<div class="cmp orbcmp idle" id="orb" title="Sanity — проверить">${NEEDLE}</div>`;
     root.getElementById("orb").onclick = openMenu;
   }
   function openMenu() {
@@ -329,7 +362,7 @@
     closePopovers();
     activeRequestId = requestId || "";
     activeTrace = [{ ms: 0, stage: "request.start", detail: { client: "sent" } }];
-    anchor.innerHTML = `<div class="pill"><div class="think">${spiralSvg("s")}</div><span>${msg || "Sanity думает…"}</span></div>`;
+    anchor.innerHTML = `<div class="pill"><div class="cmp pillcmp think">${NEEDLE}</div><span>${msg || "Sanity думает…"}</span></div>`;
     renderLoadingPanel(msg, activeTrace);
   }
   function showResult(d) {
@@ -337,11 +370,15 @@
     closePopovers();
     const v = V[d.verdict] || V["не_подтверждено"];
     anchor.innerHTML = `<div class="pill" id="pill">
-      <span class="dot" style="background:${v.fg}"></span>
+      <div class="cmp pillcmp" id="cmpr">${NEEDLE}</div>
       <span style="color:${v.fg}">${v.label}</span>
       ${d.score10 != null ? `<span style="color:#94A3B8;font-weight:400">· ${d.score10}/10</span>` : ""}
     </div>`;
     renderPanel(d, v);
+    // Стрелка «доезжает» от верха (Правда) к делению вердикта — двойной rAF, чтобы сработал transition.
+    const ang = ANG[d.verdict] != null ? ANG[d.verdict] : ANG["не_подтверждено"];
+    const ndl = root.getElementById("cmpr").querySelector(".ndl");
+    requestAnimationFrame(() => requestAnimationFrame(() => { ndl.style.transform = "rotate(" + ang + "deg)"; }));
     root.getElementById("pill").onclick = () => panel.classList.toggle("open");
     panel.classList.add("open"); // сразу показываем результат
   }
@@ -357,7 +394,7 @@
   function showError(msg, traceEvents) {
     stopTracePolling();
     closePopovers();
-    anchor.innerHTML = `<div class="orb" id="orb" title="Не удалось проверить — нажмите ещё раз">${spiralSvg("s")}</div>`;
+    anchor.innerHTML = `<div class="cmp orbcmp idle" id="orb" title="Не удалось проверить — нажмите ещё раз">${NEEDLE}</div>`;
     root.getElementById("orb").onclick = openMenu;
     const events = traceEvents || activeTrace || [];
     panel.innerHTML = `<span class="x" id="kpx">×</span><div class="row status err">Проверка остановилась</div><div class="row">${esc(msg || "Неизвестная ошибка")}</div>${settings.showTrace ? renderTrace(events) : ""}<div class="foot">${settings.showTrace ? `Подробный trace также есть в окне сервера и по адресу /debug/trace/${esc(activeRequestId || "")}.` : "Включите журнал проверки в попапе расширения, если нужны технические шаги."}</div>`;
@@ -369,27 +406,49 @@
   // ---- панель: только Кратко / Статус / Манипуляции / Источники / низ ----
   function renderPanel(d, v) {
     const manips = [];
-    if (d.manipulation && d.manipulation.detected && d.manipulation.techniques) manips.push(...d.manipulation.techniques);
-    if (Array.isArray(d.video_signals)) manips.push(...d.video_signals);
+    const seenManips = new Set();
+    const addManips = (items) => {
+      for (const item of Array.isArray(items) ? items : []) {
+        const s = String(item || "").replace(/\s+/g, " ").trim();
+        const k = s.toLowerCase();
+        if (!s || seenManips.has(k)) continue;
+        seenManips.add(k);
+        manips.push(s);
+      }
+    };
+    if (d.manipulation && d.manipulation.detected && d.manipulation.techniques) addManips(d.manipulation.techniques);
+    if (Array.isArray(d.video_signals)) addManips(d.video_signals);
     const slant = d.manipulation && d.manipulation.detected ? d.manipulation.slant : "";
+    const topManips = manips.slice(0, 10); // максимум 10 основных приёмов, остальное — лишний шум
     const srcs = (d.sources || []).filter((s) => s && s.url);
+    // Второстепенные блоки — под кнопкой «Подробнее», чтобы итог не был «простынёй».
+    const details = [
+      d.verifiability && VERIF[d.verifiability] ? `<div class="row" style="font-size:12px;color:#64748B"><b style="color:#475569">Как проверяли:</b> ${esc(VERIF[d.verifiability])}${d.expected_evidence ? `<br>${esc(d.expected_evidence)}` : ""}</div>` : "",
+      renderUserSignals(d.user_signals),
+      renderClaimChecks(d.claim_checks),
+      srcs.length ? `<div class="row"><b>Источники:</b>${srcs.map(renderSource).join("")}</div>` : `<div class="row"><b>Источники:</b> <span style="color:#94A3B8">не найдены</span></div>`,
+    ].filter(Boolean).join("");
     panel.innerHTML = `
       <span class="x" id="kpx">×</span>
       ${d.summary ? `<div class="row"><b>Кратко:</b> ${esc(d.summary)}</div>` : ""}
       <div class="row"><b>Статус:</b> <span class="status" style="color:${v.fg}">${v.label}${d.score10 != null ? ` · ${d.score10}/10` : ""}</span>${d.status_note ? ` <span style="color:#475569;font-weight:400;font-size:13px">— ${esc(d.status_note)}</span>` : ""}</div>
       ${renderScoreBreakdown(d.score_breakdown)}
-      ${d.verifiability && VERIF[d.verifiability] ? `<div class="row" style="font-size:12px;color:#64748B;margin-top:-2px"><b style="color:#475569">Как проверяли:</b> ${esc(VERIF[d.verifiability])}${d.expected_evidence ? `<br>${esc(d.expected_evidence)}` : ""}</div>` : ""}
-      ${renderUserSignals(d.user_signals)}
-      ${renderClaimChecks(d.claim_checks)}
       <div class="row"><b>Подача:</b>
-        ${manips.length ? `<span style="color:#B45309">⚠ манипуляции</span><ul class="mlist">${manips.map((m) => `<li>${esc(m)}</li>`).join("")}</ul>${slant ? `<div style="font-size:12px;color:#475569;margin-top:3px">Направленность: ${esc(slant)}</div>` : ""}` : ` <span class="none">без явных манипуляций</span>`}
+        ${topManips.length ? `<span style="color:#B45309">⚠ манипуляции</span><ul class="mlist">${topManips.map((m) => `<li>${esc(m)}</li>`).join("")}</ul>${slant ? `<div style="font-size:12px;color:#475569;margin-top:3px">Направленность: ${esc(slant)}</div>` : ""}` : ` <span class="none">без явных манипуляций</span>`}
       </div>
       ${renderAltView(d.alternative_view)}
-      ${srcs.length ? `<div class="row"><b>Источники:</b>${srcs.map(renderSource).join("")}</div>` : `<div class="row"><b>Источники:</b> <span style="color:#94A3B8">не найдены</span></div>`}
+      ${details ? `<button class="moreBtn" id="kpmore">Подробнее ▾</button><div class="moreBox" id="kpdetails" style="display:none">${details}</div>` : ""}
       ${settings.showTrace && Array.isArray(d.trace) ? renderTrace(d.trace) : ""}
       <div class="foot">${d.model ? `Модель ИИ: ${esc(d.model)}${d.isVideo ? (d.video_source === "transcript" ? " · по субтитрам" : d.video_source === "none" ? " · видео недоступно" : " · видео") : ""}<br>` : ""}ИИ может ошибаться — проверяйте важное по первоисточникам.</div>
     `;
     root.getElementById("kpx").onclick = () => panel.classList.remove("open");
+    const moreBtn = root.getElementById("kpmore");
+    if (moreBtn) moreBtn.onclick = () => {
+      const box = root.getElementById("kpdetails");
+      const shown = box.style.display !== "none";
+      box.style.display = shown ? "none" : "block";
+      moreBtn.textContent = shown ? "Подробнее ▾" : "Свернуть ▴";
+    };
   }
   function renderSource(s) {
     const t = TIER[s.tier] || TIER.anonymous;
@@ -462,9 +521,14 @@
     const requestId = makeRequestId();
     showLoading(mode === "video" ? "Sanity смотрит видео…" : "Sanity проверяет…", requestId);
     startTracePolling(requestId);
+    openLifeline(requestId);
     chrome.runtime.sendMessage(
       { type: "verify", requestId, url: location.href, pageType, claim, videoUrl },
       (resp) => {
+        // Устаревший ответ: пользователь уже ушёл со страницы или запустил новую проверку
+        // (старый fetch при этом отменён через lifeline). Не трогаем UI и чужой lifeline.
+        if (requestId !== activeRequestId) return;
+        closeLifeline();
         if (chrome.runtime.lastError) { showError(chrome.runtime.lastError.message || "канал service worker закрылся"); return; }
         if (!resp) { showError("нет ответа от service worker"); return; }
         if (resp.showTrace != null) settings.showTrace = !!resp.showTrace;

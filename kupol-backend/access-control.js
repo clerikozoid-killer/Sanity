@@ -81,8 +81,8 @@ function parseTokenEntry(entry, index, defaults) {
 }
 
 const defaults = {
-  clientDailyRequests: intEnv("SANITY_CLIENT_DAILY_REQUESTS", 30),
-  clientDailyUnits: intEnv("SANITY_CLIENT_DAILY_UNITS", 150),
+  clientDailyRequests: intEnv("SANITY_CLIENT_DAILY_REQUESTS", 10000),
+  clientDailyUnits: intEnv("SANITY_CLIENT_DAILY_UNITS", 10000),
   clientPerMinute: intEnv("SANITY_CLIENT_RPM", 6),
 };
 
@@ -99,8 +99,8 @@ export const accessConfig = {
   authRequired: requireAuthEnv || tokenClients.size > 0,
   publicAccess: flagEnv("SANITY_PUBLIC_ACCESS", !requireAuthEnv && tokenClients.size === 0),
   tokenCount: tokenClients.size,
-  globalDailyRequests: intEnv("SANITY_GLOBAL_DAILY_REQUESTS", 200),
-  globalDailyUnits: intEnv("SANITY_DAILY_BUDGET_UNITS", 1000),
+  globalDailyRequests: intEnv("SANITY_GLOBAL_DAILY_REQUESTS", 10000),
+  globalDailyUnits: intEnv("SANITY_DAILY_BUDGET_UNITS", 10000),
   maxConcurrent: intEnv("SANITY_MAX_CONCURRENT", 2),
   clientMaxConcurrent: intEnv("SANITY_CLIENT_MAX_CONCURRENT", 1),
   clientDailyRequests: defaults.clientDailyRequests,
@@ -287,7 +287,17 @@ export function requireAccess(req, res, next) {
   res.set("X-Sanity-Client", auth.client.label);
   res.set("X-Sanity-Daily-Remaining", String(usageStart.dailyRemaining));
   res.set("X-Sanity-Budget-Remaining", String(usageStart.budgetRemaining));
-  res.on("finish", () => usageStart.finish(res.statusCode));
+  // Освобождаем слот ровно один раз: "finish" — нормальный ответ; "close" — оборванное
+  // соединение (MV3 усыпил service worker на долгой видео-проверке, таймаут, закрытая вкладка).
+  // Без обработки "close" счётчик in-flight «утекал» и навсегда блокировал клиента (client_busy).
+  let settled = false;
+  const settle = () => {
+    if (settled) return;
+    settled = true;
+    usageStart.finish(res.statusCode);
+  };
+  res.on("finish", settle);
+  res.on("close", settle);
   next();
 }
 

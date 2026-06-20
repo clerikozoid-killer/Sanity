@@ -51,7 +51,9 @@ function normClaimChecks(items, quality = {}, topVerifiability = "") {
   // мнение за подтверждение (вердикт по claim'у должен опираться на источники).
   const noSources = (quality.distinctDomains || 0) === 0;
   const topSelfEvident = topVerifiability === "self_evident";
-  return arr.slice(0, 8).map((x) => {
+  // До 14: при чанковой проверке сюда стекаются утверждения со всех кусков ролика, и резать
+  // их до 8 снова прятало бы нагруженные тезисы (ровно то «горлышко», что мы чиним).
+  return arr.slice(0, 14).map((x) => {
     let verdict = normalizeVerdict(x?.verdict);
     let signal = ["green", "yellow", "red"].includes(String(x?.signal || "").toLowerCase())
       ? String(x.signal).toLowerCase()
